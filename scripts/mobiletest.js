@@ -26,10 +26,10 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 (async () => {
   if (!fs.existsSync(MODEL)) { console.error(`model not found: ${MODEL}`); process.exit(2); }
-  const srv = spawn(process.execPath, [path.join(root, 'server.js'), `--port=${PORT}`], { env: { ...process.env, STEPVIEWER_NO_BROWSER: '1', STEPVIEWER_KEEPALIVE: '1' }, stdio: 'ignore' });
+  const srv = spawn(process.execPath, [path.join(root, 'server.js'), `--port=${PORT}`], { env: { ...process.env, STEPVIEWER_NO_BROWSER: '1', STEPVIEWER_KEEPALIVE: '1', STEPVIEWER_PARENT_PID: String(process.pid) }, stdio: 'ignore' });
   await wait(700);
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'sv-mobile-'));
-  const browser = await puppeteer.launch({ executablePath: EDGE, headless: 'new', userDataDir: profile, args: ['--use-angle=d3d11', '--enable-webgl', '--ignore-gpu-blocklist'] });
+  const browser = await puppeteer.launch({ executablePath: EDGE, headless: 'new', pipe: true, userDataDir: profile, args: ['--use-angle=d3d11', '--enable-webgl', '--ignore-gpu-blocklist'] });
   try {
     for (const [dev, W, H, dpr, compact] of DEVICES) {
       const page = await browser.newPage();

@@ -16,7 +16,8 @@
     "mobiletest": "node scripts/mobiletest.js",
     "stltest": "node scripts/stltest.js",
     "urdftest": "node scripts/urdftest.js",
-    "mcptest": "node scripts/mcptest.js"
+    "mcptest": "node scripts/mcptest.js",
+    "placetest": "node scripts/placetest.js"
   },
   "keywords": [],
   "author": "",

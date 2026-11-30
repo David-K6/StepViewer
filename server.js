@@ -70,7 +70,7 @@ function getBuildId() {
   if (!sea) return (buildId = 'dev');
   const h = crypto.createHash('sha1').update(getVersion());
   for (const f of ['index.html', 'main.js', 'worker.js', 'swfile.js', 'xtfile.js', 'stlfile.js', 'urdffile.js', 'style.css', 'vendor/three.module.js', 'vendor/three.core.js',
-    'vendor/three-mesh-bvh.module.js', 'vendor/occt-import-js.js', 'vendor/addons/OrbitControls.js', 'vendor/addons/CSS2DRenderer.js']) {
+    'vendor/three-mesh-bvh.module.js', 'vendor/occt-import-js.js', 'vendor/addons/OrbitControls.js', 'vendor/addons/TransformControls.js', 'vendor/addons/CSS2DRenderer.js']) {
     const b = getAsset(f);
     h.update(f).update(b || '');
   }
@@ -939,6 +939,10 @@ async function main() {
     // the windows of the previous version reconnect by themselves (and reload); open one only if none does
     setTimeout(() => { if (clients.size === 0) openBrowser(appUrl(serverUrl)); }, 8000);
   } else openBrowser(appUrl(serverUrl));
+
+  // Tests: a server started by a test script ends with it, even when the script is killed (no orphaned servers).
+  const parentPid = Number(process.env.STEPVIEWER_PARENT_PID);
+  if (parentPid > 0) setInterval(() => { try { process.kill(parentPid, 0); } catch { log('parent process gone, exiting'); process.exit(0); } }, 2000).unref();
 
   // If no window ever connects (browser failed to open), don't linger forever.
   setTimeout(() => {

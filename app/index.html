@@ -20,6 +20,8 @@
   <button id="btnTree" class="btn icon mob-only" title="모델 트리" aria-label="모델 트리">☰</button>
   <div class="brand">STEP<span>Viewer</span></div>
   <button id="btnOpen" class="btn primary" title="파일 열기 (Ctrl+O)">＋ 열기</button>
+  <button id="btnAddPart" class="btn wide-only" title="열린 파일에 다른 파일의 부품을 추가해 배치합니다" disabled>＋ 부품 추가</button>
+  <input id="addInput" type="file" multiple accept=".step,.stp,.iges,.igs,.brep,.brp,.sldprt,.sldasm,.x_t,.xmt_txt,.stl,.obj" hidden>
   <input id="fileInput" type="file" multiple accept=".step,.stp,.iges,.igs,.brep,.brp,.sldprt,.sldasm,.x_t,.xmt_txt,.urdf,.stl,.obj" hidden>
   <nav id="tabs"></nav>
   <div class="spacer"></div>
@@ -31,6 +33,7 @@
       <option value="fine">정밀</option>
     </select>
   </label>
+  <button id="btnAddPart2" class="btn mob-only" title="열린 파일에 다른 파일의 부품을 추가합니다" disabled>부품 추가</button>
   <button id="btnUpdate" class="btn" title="업데이트 확인">업데이트 확인</button>
   <button id="btnHelp" class="btn icon" title="단축키 (?)">?</button>
   </div>
@@ -78,6 +81,7 @@
         <button class="tool" data-mode="angle" title="각도 측정 (A)">∠<small>각도</small></button>
         <button class="tool" data-mode="radius" title="반경/지름 측정: 원형 모서리·원통면 클릭 또는 3점 (R)">◯<small>반경</small></button>
         <button class="tool" data-mode="face" title="면 정보: 면적/법선 (G)">▱<small>면</small></button>
+        <button class="tool" data-mode="move" title="부품 이동·회전: 끌기, 핸들, 값 입력 (M)">✥<small>이동</small></button>
       </div>
       <div class="group">
         <button class="tool hidden" id="btnJoints" title="관절 움직이기 (J)">⟲<small>관절</small></button>
@@ -146,6 +150,27 @@
       <div id="jointList" class="jlist"></div>
     </div>
 
+    <div id="placePanel" class="floating hidden">
+      <div class="panel-head"><span id="placeTitle">배치</span>
+        <div class="row-btns">
+          <button class="btn sm" id="btnPlaceMove" title="이동 핸들 (화살표: 축 방향, 사각형: 평면)">이동</button>
+          <button class="btn sm" id="btnPlaceRot" title="회전 핸들 (고리)">회전</button>
+          <button class="btn sm" id="btnPlaceReset" title="선택한 부품을 처음 위치로">원위치</button>
+        </div>
+      </div>
+      <div id="placeBody" class="pgrid">
+        <span class="plbl">이동 mm</span>
+        <label>X<input type="number" step="1" data-k="x"></label>
+        <label>Y<input type="number" step="1" data-k="y"></label>
+        <label>Z<input type="number" step="1" data-k="z"></label>
+        <span class="plbl">회전 °</span>
+        <label title="Roll: X축">R<input type="number" step="5" data-k="roll"></label>
+        <label title="Pitch: Y축">P<input type="number" step="5" data-k="pitch"></label>
+        <label title="Yaw: Z축">Y<input type="number" step="5" data-k="yaw"></label>
+      </div>
+      <div id="placeHint" class="hint"></div>
+    </div>
+
     <div id="measurePanel" class="floating hidden">
       <div class="panel-head"><span>측정</span>
         <div class="row-btns">
@@ -176,6 +201,9 @@
       <div class="sep"></div>
       <button data-act="normalView" role="menuitem">면에 수직으로 보기</button>
       <button data-act="exportDxf" role="menuitem">DXF로 내보내기…</button>
+      <div class="sep"></div>
+      <button data-act="place" role="menuitem">이동·회전 (배치)<span class="k">M</span></button>
+      <button data-act="addPart" role="menuitem">부품 추가…</button>
     </div>
     <div id="entityPanel" class="floating hidden">
       <div class="panel-head"><span>선택한 요소</span>
@@ -271,6 +299,8 @@
       <tr><td>I</td><td>선택 항목 격리</td></tr>
       <tr><td>S D A R G</td><td>선택 / 거리 / 각도 / 반경 / 면 정보</td></tr>
       <tr><td>X / E / O / P</td><td>단면 / 모서리 / 원점 표시 / 원근·직교</td></tr>
+      <tr><td>M</td><td>이동 모드: 부품을 끌어 옮기기, 화살표·고리 핸들로 축 이동·회전, 배치 패널에 X·Y·Z(mm)·Roll·Pitch·Yaw(°) 입력, 원위치</td></tr>
+      <tr><td>＋ 부품 추가</td><td>다른 파일의 부품을 열린 탭에 추가 (선택된 채 이동 모드로 열림)</td></tr>
       <tr><td>J</td><td>URDF 관절 패널: 슬라이더·숫자로 관절 각도(직선 관절은 mm) 변경, 이름 클릭 시 그 관절이 움직이는 부품 선택</td></tr>
       <tr><td>단면 평면 드래그</td><td>단면 패널이 열려 있을 때 파란 평면을 왼쪽 드래그하면 단면 위치 이동</td></tr>
       <tr><td>0 1 3 7 (Ctrl: 반대편)</td><td>등각 / 정면 / 우측 / 평면 뷰</td></tr>

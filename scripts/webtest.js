@@ -35,7 +35,7 @@ const check = (cond, msg, extra = '') => { console.log(`${cond ? 'PASS' : 'FAIL'
   }).listen(PORT, '127.0.0.1');
 
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'sv-web-'));
-  const browser = await puppeteer.launch({ executablePath: EDGE, headless: 'new', userDataDir: profile,
+  const browser = await puppeteer.launch({ executablePath: EDGE, headless: 'new', pipe: true, userDataDir: profile,
     args: ['--use-angle=d3d11', '--enable-webgl', '--ignore-gpu-blocklist', '--window-size=1400,900'] });
   const errors = [];
   try {

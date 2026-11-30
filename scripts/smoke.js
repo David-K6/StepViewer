@@ -71,11 +71,11 @@ function dxfLoops(text, scale = 1) {
     res.end(JSON.stringify({ tag_name: '99.0.0', html_url: 'https://example.invalid/releases/99.0.0', assets: [] }));
   }).listen(PORT + 100, '127.0.0.1');
   const srv = spawn(process.execPath, [path.join(root, 'server.js'), `--port=${PORT}`], {
-    env: { ...process.env, STEPVIEWER_NO_BROWSER: '1', STEPVIEWER_KEEPALIVE: '1', STEPVIEWER_UPDATE_API: `http://127.0.0.1:${PORT + 100}/latest` }, stdio: 'pipe',
+    env: { ...process.env, STEPVIEWER_NO_BROWSER: '1', STEPVIEWER_KEEPALIVE: '1', STEPVIEWER_PARENT_PID: String(process.pid), STEPVIEWER_UPDATE_API: `http://127.0.0.1:${PORT + 100}/latest` }, stdio: 'pipe',
   });
   await wait(600);
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'sv-smoke-'));
-  const browser = await puppeteer.launch({ executablePath: EDGE, headless: 'new', userDataDir: profile,
+  const browser = await puppeteer.launch({ executablePath: EDGE, headless: 'new', pipe: true, userDataDir: profile,
     args: ['--use-angle=d3d11', '--enable-webgl', '--ignore-gpu-blocklist', '--window-size=1600,1000'] });
   const errors = [];
   let serverGone = false;
