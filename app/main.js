@@ -249,7 +249,7 @@ function renderTabs() {
 /** @param force also when tab is already active (closeTab: no tab left takes over the screen) */
 function activateTab(tab, force = false) {
   if (active === tab && !force) return;
-  if (placeReady) { endGizmoDrag(); if (bodyDrag) endBodyDrag(null, true); down = null; clearTimeout(longPressTimer); }
+  if (placeReady) { if (place.placing) commitPlacing(); endGizmoDrag(); if (bodyDrag) endBodyDrag(null, true); down = null; clearTimeout(longPressTimer); }
   closeContextMenu();
   if (camAnim) { camAnim.step(Infinity); camAnim = null; }
   if (active) {
@@ -302,6 +302,8 @@ function closeTab(tab) {
     }
     for (const e of tab.edgeObjs) { e.geometry.dispose(); e.material.dispose(); }
     for (const m of tab.measures) disposeMeasure(m);
+    tab.undo = []; tab.redo = [];
+    collectUndo(tab); // measurements and parts kept only for undo (those of the tab itself are disposed here)
     if (tab.pending) { disposeMeasure(tab.pending); tab.pending = null; }
     if (tab.entGroup) { clearGroup(tab.entGroup); clearGroup(tab.entHoverGroup); tab.entities = []; }
     for (const p of tab.parts) disposeFaceCache(p);
@@ -823,7 +825,7 @@ function partsMoved(tab, moved) {
     g.moved.add(p); drop.delete(p); // decided when the drag ends
     if (p.T) { const e = p.T.elements; g.peak = Math.max(g.peak || 0, Math.abs(e[12]) + Math.abs(e[13]) + Math.abs(e[14])); }
   }
-  dropStale(tab, drop);
+  if (!tab.undoBusy) dropStale(tab, drop); // (undo puts back the measurements of the state it restores)
   if (active === tab && [...tab.selection].some((p) => ms.has(p))) updateProps();
   requestRender();
 }
@@ -948,13 +950,14 @@ const jointOfRow = (el) => { const row = el.closest && el.closest('.jrow'); retu
 $('jointList').addEventListener('input', (e) => {
   const j = jointOfRow(e.target);
   if (!j || !e.target.classList.contains('jpos')) return;
+  record(active, 'joint:' + j.name);
   setJoint(active, j, jointFromDisp(j, Number(e.target.value)));
 });
 $('jointList').addEventListener('change', (e) => {
   const j = jointOfRow(e.target);
   if (!j || !e.target.classList.contains('jnum')) return;
   const v = Number(e.target.value);
-  if (e.target.value.trim() !== '' && Number.isFinite(v)) setJoint(active, j, jointFromDisp(j, v));
+  if (e.target.value.trim() !== '' && Number.isFinite(v)) { record(active); setJoint(active, j, jointFromDisp(j, v)); }
   syncJointValues();
 });
 $('jointList').addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.classList.contains('jnum')) e.target.blur(); });
@@ -988,6 +991,7 @@ $('jointList').addEventListener('focusout', (e) => { if (active && active.robot 
 $('jointFree').onchange = (e) => {
   const tab = active, R = tab && tab.robot;
   if (!R) return;
+  record(tab);
   R.free = e.target.checked;
   if (!R.free) for (const j of R.ui) if (!j.master) setJoint(tab, j, j.value); // same rule as typing a value
   renderJointPanel();
@@ -996,6 +1000,7 @@ $('jointFree').onchange = (e) => {
 $('btnJointHome').onclick = () => {
   const tab = active, R = tab && tab.robot;
   if (!R) return;
+  record(tab);
   for (const j of R.joints) j.value = j.home;
   schedulePose(tab);
 };
@@ -1003,7 +1008,7 @@ $('btnJoints').onclick = () => toggleJointPanel();
 
 // ---------------------------------------------------------------- materials / visibility
 let colorEditing = false;
-function effOpacity(tab, p) { return p.opacity * tab.globalOpacity; }
+function effOpacity(tab, p) { return (p.placing ? Math.min(p.opacity, 0.5) : p.opacity) * tab.globalOpacity; } // placing: half
 function applyPart(tab, p) {
   const o = effOpacity(tab, p);
   const m = p.material;
@@ -1523,6 +1528,7 @@ function pick(ev) {
   // nearest real (unclipped) surface
   let surf = null;
   for (const h of hits) {
+    if (h.object.userData.part && h.object.userData.part.placing) continue; // follows the cursor: not under it
     if (clipped(h.point, null, hitEps(h))) continue;
     const normal = h.face ? h.face.normal.clone() : new THREE.Vector3(0, 0, 1);
     if (normal.dot(ray.direction) > 0) normal.negate();
@@ -1541,7 +1547,7 @@ function pick(ev) {
       // is this point of the cut plane inside a (cap-visible) solid?
       let owner = null;
       for (const p of tab.parts) {
-        if (capVisiblePart(tab, p) && pointInPart(p, pt, numEps(pt))) { owner = p; break; }
+        if (capVisiblePart(tab, p) && !p.placing && pointInPart(p, pt, numEps(pt))) { owner = p; break; }
       }
       if (!owner) continue;
       const n = pl.normal.clone();
@@ -1855,6 +1861,7 @@ const HINTS = {
 };
 
 function setMode(m) {
+  if (placeReady && place.placing && m !== 'select') commitPlacing(); // another tool: put down where it is
   cancelPending();
   if (placeReady && down) { down = null; clearTimeout(longPressTimer); } // a press held across a tool change is no click
   mode = m;
@@ -2024,6 +2031,7 @@ function faceMeasure(tab, hit) {
 
 /** parts: the parts it was measured on (moving one of them removes it) */
 function addMeasure(tab, type, lines, labelText, labelPos, objs, parts = []) {
+  record(tab);
   const group = new THREE.Group();
   for (const o of objs) group.add(o);
   const lbl = mkLabel(labelText);
@@ -2045,8 +2053,10 @@ function disposeMeasure(m) {
   });
 }
 function removeMeasure(tab, m) {
-  disposeMeasure(m);
+  m.group.removeFromParent(); // kept for undo until no state refers to it (collectUndo disposes it)
+  (tab.retired ||= new Set()).add(m);
   tab.measures = tab.measures.filter((x) => x !== m);
+  collectUndo(tab);
   renderMeasureList();
   requestRender();
 }
@@ -2061,7 +2071,7 @@ function renderMeasureList() {
     d.className = 'mitem';
     d.innerHTML = `<span>${ICON[m.type]}${i + 1}</span><div class="mv">${m.lines.join('<br>')}</div>`;
     const x = Object.assign(document.createElement('button'), { textContent: '✕', title: '삭제' });
-    x.onclick = () => removeMeasure(tab, m);
+    x.onclick = () => { record(tab); removeMeasure(tab, m); };
     d.appendChild(x);
     d.onmouseenter = () => { m.label.element.style.background = '#ffd16655'; };
     d.onmouseleave = () => { m.label.element.style.background = ''; };
@@ -3138,6 +3148,7 @@ function hideSelected() {
   const tab = active;
   if (!tab || !tab.selection.size) return;
   const list = [...tab.selection];
+  record(tab);
   tab.selection.clear();
   setVisible(tab, list, false);
   updateProps();
@@ -3145,6 +3156,7 @@ function hideSelected() {
 function isolateSelected() {
   const tab = active;
   if (!tab || !tab.selection.size) return;
+  record(tab);
   for (const p of tab.parts) p.visible = tab.selection.has(p);
   refreshParts(tab);
   updateTreeStates();
@@ -3153,13 +3165,15 @@ function isolateSelected() {
 }
 function showAll() {
   const tab = active;
-  if (!tab) return;
+  if (!tab || tab.parts.every((p) => p.visible)) return;
+  record(tab);
   setVisible(tab, tab.parts, true);
 }
 /** hide every part that is not selected (camera stays where it is, unlike isolate) */
 function hideOthers() {
   const tab = active;
   if (!tab || !tab.selection.size) return;
+  record(tab);
   setVisible(tab, tab.parts.filter((p) => !tab.selection.has(p) && p.visible), false);
 }
 
@@ -3305,6 +3319,7 @@ $('tree').addEventListener('click', (e) => {
   }
   if (e.target.classList.contains('eye')) {
     const anyVis = n.partList.some((p) => p.visible);
+    record(tab);
     setVisible(tab, n.partList, !anyVis);
     return;
   }
@@ -3353,6 +3368,7 @@ $('selOpacity').oninput = (e) => {
   const tab = active;
   if (!tab) return;
   const v = Number(e.target.value) / 100;
+  record(tab, 'opacity');
   for (const p of tab.selection) p.opacity = v;
   $('selOpacityVal').textContent = e.target.value + '%';
   refreshParts(tab, [...tab.selection]);
@@ -3361,6 +3377,7 @@ $('selColor').oninput = (e) => {
   const tab = active;
   if (!tab) return;
   const c = new THREE.Color(e.target.value);
+  record(tab, 'color');
   for (const p of tab.selection) {
     p.baseColor.copy(c);
     if (p.hasVertexColors) { p.material.vertexColors = false; p.hasVertexColors = false; p.material.needsUpdate = true; }
@@ -3408,12 +3425,13 @@ document.querySelectorAll('#toolbar [data-view]').forEach((b) => { b.onclick = (
 $('btnEdges').onclick = () => { if (!active) return; active.showEdges = !active.showEdges; active.edgeDirty = true; syncToolbar(); requestRender(); };
 $('btnProj').onclick = toggleProjection;
 function clearMeasures(tab) {
-  for (const m of tab.measures) disposeMeasure(m);
+  for (const m of tab.measures) { m.group.removeFromParent(); (tab.retired ||= new Set()).add(m); }
   tab.measures = [];
+  collectUndo(tab);
   renderMeasureList();
   requestRender();
 }
-$('btnClearMeasure').onclick = () => { if (active) clearMeasures(active); };
+$('btnClearMeasure').onclick = () => { if (active && active.measures.length) { record(active); clearMeasures(active); } };
 
 function updateStatus() {
   const tab = active;
@@ -3485,6 +3503,7 @@ canvas.addEventListener('pointerup', (e) => {
   if (active !== d.tab || selKeyOf(active) !== d.sel) return;
   if (d.b === 2) { onRightClick(e); return; }
   if (d.b !== 0) return;
+  if (place.placing && place.placing.tab === active) { movePlacing(placingPoint(e)); commitPlacing(); return; } // put down here
   onClick(e);
 });
 canvas.addEventListener('pointercancel', (e) => {
@@ -3501,6 +3520,12 @@ canvas.addEventListener('pointercancel', (e) => {
   endBodyDrag(e, true);
 });
 canvas.addEventListener('pointermove', (e) => {
+  lastCanvasPointer = { clientX: e.clientX, clientY: e.clientY };
+  if (place.placing && place.placing.tab === active && !(e.buttons & 7)) { // the added parts follow the cursor
+    place.placingNext = lastCanvasPointer;
+    if (!place.placingRaf) place.placingRaf = requestAnimationFrame(() => { place.placingRaf = 0; if (place.placingNext) movePlacing(placingPoint(place.placingNext)); place.placingNext = null; });
+    return;
+  }
   if (planeDrag) { if (e.pointerId === planeDrag.id) dragSectionTo(e); return; }
   if (bodyDrag) { if (e.pointerId === bodyDrag.id) dragBodyTo(e); return; }
   if (down && e.pointerId === down.id) down.max = Math.max(down.max, Math.hypot(e.clientX - down.x, e.clientY - down.y));
@@ -3647,6 +3672,10 @@ async function importBuffer(tab, name, getBuffer, size, resolveFile = null, batc
 /** parsed result -> parts of tab (at the coordinates of their file), selected, in the move mode */
 function addImported(tab, name, result, batch = null) {
   if (result.robot) { toast(`${name}: URDF 로봇은 부품으로 추가할 수 없습니다. 새 탭으로 여세요.`, true); return null; }
+  if (!result.meshes.length) { toast(`${name}: 추가할 형상이 없습니다.`, true); return null; }
+  // one undo step for everything added in one go (taken before the first of its files)
+  let before = batch && batch.undoSnap;
+  if (!before) { before = undoState(tab); pushUndo(tab, before); tab.undoKey = null; if (batch) batch.undoSnap = before; }
   const base = tab.parts.length;
   const added = result.meshes.map((m, i) => makePart(tab, m, base + i));
   if (!added.length) { toast(`${name}: 추가할 형상이 없습니다.`, true); return null; }
@@ -3665,18 +3694,185 @@ function addImported(tab, name, result, batch = null) {
   if (batch) batch.parts.push(...added);
   const sel = batch ? batch.parts.filter((p) => tab.parts.includes(p)) : added;
   if (active === tab) {
-    selectParts(sel);
-    if (mode !== 'move') setMode('move');
+    // its origin (the file's 0, 0, 0) follows the cursor, half transparent, until a click puts it there
+    startPlacing(tab, sel, before);
     renderTree(); updateStatus();
-    revealPart(tab, added[0]);
-  } else { // in the background: it becomes that tab's selection
+  } else { // in the background: it becomes that tab's selection, where its file put it
     const was = [...tab.selection];
     tab.selection = new Set(sel);
     for (const p of new Set([...was, ...sel])) applyPart(tab, p);
   }
-  toast(`${label}: 부품 ${added.length}개를 추가했습니다. 끌거나 핸들·값으로 배치하세요.`);
+  toast(active === tab ? `${label}: 부품 ${added.length}개 — 놓을 위치를 클릭하세요 (원점이 커서를 따라갑니다, Esc: 취소).`
+    : `${label}: 부품 ${added.length}개를 추가했습니다.`);
   requestRender();
   return added;
+}
+
+/** parts just added follow the cursor with the origin of their file until a click puts them down */
+function startPlacing(tab, parts, before) {
+  endDrags();
+  let pl = place.placing;
+  if (!pl || pl.tab !== tab) { if (pl) commitPlacing(); pl = place.placing = { tab, parts: [], P: null, before }; }
+  for (const p of parts) if (!pl.parts.includes(p)) { pl.parts.push(p); p.placing = true; ensureLocal(p); }
+  selectParts([]);
+  if (mode !== 'select') setMode('select');
+  refreshParts(tab, pl.parts);
+  movePlacing(pl.P || (lastCanvasPointer && placingPoint(lastCanvasPointer)) || tab.target.clone());
+}
+/** where the cursor puts the origin: a point of the model under it (snapped to vertices and edges), else the plane
+ *  facing the view through the view's centre */
+function placingPoint(e) {
+  const tab = active;
+  if (!tab) return null;
+  const h = pick(e);
+  if (h) return (h.cap ? h : snapHit({ ...h, point: h.point.clone() }, e, true)).point.clone();
+  setRayFromEvent(e);
+  const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(tab.camera.getWorldDirection(new THREE.Vector3()), tab.target);
+  return raycaster.ray.intersectPlane(plane, new THREE.Vector3());
+}
+function movePlacing(P) {
+  const pl = place.placing;
+  if (!pl || !P) return;
+  pl.P = P.clone();
+  const T = new THREE.Matrix4().makeTranslation(P.x, P.y, P.z), moved = [];
+  for (const p of pl.parts) {
+    if (!pl.tab.parts.includes(p) || (p.T && p.T.equals(T))) continue;
+    p.T = T.clone();
+    placePart(p, T);
+    moved.push(p);
+  }
+  if (moved.length) partsMoved(pl.tab, moved);
+  requestRender();
+}
+/** put them down where they are: back to full opacity, selected and ready to move */
+function commitPlacing() {
+  const pl = place.placing;
+  if (!pl) return;
+  place.placing = null;
+  const tab = pl.tab, parts = pl.parts.filter((p) => tab.parts.includes(p));
+  for (const p of pl.parts) { p.placing = false; if (p.T && p.T.equals(_I4)) p.T = null; }
+  if (tab.closed) return;
+  refreshParts(tab, parts);
+  if (active === tab) { selectParts(parts); if (mode !== 'move') setMode('move'); }
+  syncPlaceUI();
+  requestRender();
+}
+/** Esc: the parts are not added after all (the tab goes back to before the add; nothing to redo) */
+function cancelPlacing() {
+  const pl = place.placing;
+  if (!pl) return;
+  place.placing = null;
+  for (const p of pl.parts) p.placing = false;
+  const tab = pl.tab;
+  if (tab.closed) return;
+  if (pl.before) {
+    const i = tab.undo ? tab.undo.lastIndexOf(pl.before) : -1;
+    if (i >= 0) tab.undo.splice(i, 1);
+    applyUndoState(tab, pl.before);
+  }
+  toast('부품 추가를 취소했습니다.');
+}
+let lastCanvasPointer = null;
+
+// ---------------------------------------------------------------- undo / redo (Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y): 10 steps per tab
+// Undoable: placing parts (drags, rings, values, 원위치), adding parts, showing / hiding, color and opacity of parts,
+// measurements added or deleted, robot joints. Not: the view, the selection, sections, the tool. Each step is the
+// state before it; parts and measurements a state still refers to are kept (detached) until no state does.
+const UNDO_MAX = 10;
+function undoState(tab) {
+  const R = tab.robot;
+  return {
+    parts: tab.parts.slice(),
+    st: new Map(tab.parts.map((p) => [p, { T: p.T ? p.T.clone() : null, vis: p.visible, op: p.opacity, col: p.baseColor.clone(), rgb: p.rgb, vc: p.hasVertexColors }])),
+    root: tab.rootNode ? { children: tab.rootNode.children.slice(), partList: tab.rootNode.partList.slice() } : null,
+    measures: tab.measures.slice(),
+    joints: R ? { free: R.free, v: R.joints.map((j) => j.value) } : null,
+  };
+}
+function pushUndo(tab, st) {
+  (tab.undo ||= []).push(st);
+  if (tab.undo.length > UNDO_MAX) tab.undo.shift();
+  tab.redo = [];
+  collectUndo(tab);
+}
+/** the state before an action; key: repeated input of one control (a slider, a color) within 1.5 s is one step */
+function record(tab, key = null) {
+  if (!tab || tab.loading || tab.undoBusy) return;
+  const now = performance.now();
+  if (key && tab.undoKey === key && now - tab.undoAt < 1500) { tab.undoAt = now; return; }
+  tab.undoKey = key; tab.undoAt = now;
+  pushUndo(tab, undoState(tab));
+}
+function undo(tab) { stepUndo(tab, 'undo', 'redo', '되돌렸습니다', '되돌릴 작업이 없습니다.'); }
+function redo(tab) { stepUndo(tab, 'redo', 'undo', '다시 실행했습니다', '다시 실행할 작업이 없습니다.'); }
+function stepUndo(tab, from, to, done, none) {
+  if (!tab || tab.loading) return;
+  if (place.placing && place.placing.tab === tab) { cancelPlacing(); return; } // an add being placed: cancelled
+  endDrags();
+  if (planeDrag) return;
+  const st = tab[from] && tab[from].pop();
+  if (!st) { toast(none); return; }
+  (tab[to] ||= []).push(undoState(tab));
+  if (tab[to].length > UNDO_MAX) tab[to].shift();
+  tab.undoKey = null;
+  applyUndoState(tab, st);
+  toast(`${done} (되돌리기 ${(tab.undo || []).length} · 다시 실행 ${(tab.redo || []).length})`);
+}
+function applyUndoState(tab, st) {
+  tab.undoBusy = true;
+  try {
+    if (active === tab) cancelPending();
+    const before = new Set(tab.parts), after = new Set(st.parts);
+    for (const p of before) if (!after.has(p)) { p.mesh.removeFromParent(); tab.triCount -= p.triCount; (tab.retiredParts ||= new Set()).add(p); if (tab.hover === p) tab.hover = null; }
+    for (const p of after) if (!before.has(p)) { tab.model.add(p.mesh); tab.triCount += p.triCount; tab.retiredParts && tab.retiredParts.delete(p); }
+    tab.parts = st.parts.slice();
+    if (st.root && tab.rootNode) { tab.rootNode.children = st.root.children.slice(); tab.rootNode.partList = st.root.partList.slice(); }
+    const moved = [];
+    for (const p of st.parts) {
+      const t = st.st.get(p);
+      if (!((!t.T && !p.T) || (t.T && p.T && t.T.equals(p.T)))) { ensureLocal(p); p.T = t.T ? t.T.clone() : null; placePart(p, p.T || _I4); moved.push(p); }
+      p.visible = t.vis; p.opacity = t.op; p.baseColor.copy(t.col); p.rgb = t.rgb;
+      if (p.hasVertexColors !== t.vc) { p.hasVertexColors = t.vc; p.material.vertexColors = t.vc; p.material.needsUpdate = true; }
+    }
+    if (st.joints && tab.robot) {
+      tab.robot.free = st.joints.free;
+      tab.robot.joints.forEach((j, i) => { j.value = st.joints.v[i]; });
+      moved.push(...poseRobot(tab, true));
+    }
+    // the measurements as they were (those it had are kept for redo)
+    const keep = new Set(st.measures);
+    for (const m of tab.measures) if (!keep.has(m)) { m.group.removeFromParent(); (tab.retired ||= new Set()).add(m); }
+    for (const m of st.measures) if (!tab.measures.includes(m)) { tab.measureGroup.add(m.group); tab.retired && tab.retired.delete(m); }
+    tab.measures = st.measures.slice();
+    for (const p of [...tab.selection]) if (!after.has(p)) tab.selection.delete(p);
+    if (tab.entities && tab.entities.some((x) => !after.has(x.part))) setEntities(tab, tab.entities.filter((x) => after.has(x.part)));
+    if (moved.length) partsMoved(tab, moved); else modelBoxChanged(tab);
+    tab.edgeDirty = true;
+    refreshParts(tab);
+    place.key = ''; place.entered = null;
+    if (active === tab) {
+      renderTree(); updateStatus(); renderMeasureList(); updateProps(); syncPlaceUI();
+      if (tab.robot) { renderJointPanel(); syncJointValues(); }
+    }
+  } finally { tab.undoBusy = false; }
+  collectUndo(tab);
+  requestRender();
+}
+/** parts and measurements no state refers to any more are disposed */
+function collectUndo(tab) {
+  const states = [...(tab.undo || []), ...(tab.redo || [])];
+  if (tab.retired && tab.retired.size) {
+    const live = new Set(tab.measures);
+    for (const st of states) for (const m of st.measures) live.add(m);
+    for (const m of [...tab.retired]) if (!live.has(m)) { disposeMeasure(m); tab.retired.delete(m); }
+  }
+  if (tab.retiredParts && tab.retiredParts.size) {
+    const live = new Set(tab.parts);
+    for (const st of states) for (const p of st.parts) live.add(p);
+    for (const p of [...tab.retiredParts]) if (!live.has(p)) {
+      disposeFaceCache(p); p.mesh.geometry.disposeBoundsTree?.(); p.mesh.geometry.dispose(); p.material.dispose(); tab.retiredParts.delete(p);
+    }
+  }
 }
 
 // ---------------------------------------------------------------- placing parts: move / rotate (drag, handles, values)
@@ -3879,6 +4075,13 @@ function nearestRingAngle(r, e, from) {
 }
 function stepRing(e) {
   turnRing(e);
+  // the turn catches on whole 5 degree steps within 0.5 degree (like a magnet)
+  const deg = ring.angle * 180 / Math.PI, s5 = Math.round(deg / 5) * 5;
+  if (Math.abs(deg - s5) <= 0.5) {
+    const d = s5 * Math.PI / 180 - ring.angle, qa = ring.qa ?? ring.angle;
+    ring.angle += d; ring.qa = qa + d;
+  }
+  showRingAngle(e, ring.angle * 180 / Math.PI, Math.abs(deg - s5) <= 0.5);
   // applied here too: TransformControls only reports a change where its own (finite) drag plane is hit
   gizmoTarget.quaternion.setFromAxisAngle(ring.axis, ring.qa ?? ring.angle).multiply(ring.q0);
   place.moved = true;
@@ -3924,8 +4127,18 @@ function turnRing(e) {
   ring.inside = false;
   ring.prev = cur;
 }
+/** the angle turned so far, next to the pointer (bold on a 5 degree step) */
+function showRingAngle(e, deg, onStep) {
+  const el = $('ringAngle'), r = viewportEl.getBoundingClientRect();
+  if (!e) { el.classList.add('hidden'); return; }
+  el.textContent = `${deg >= 0 ? '+' : ''}${fmt(deg, 1)}°`;
+  el.classList.toggle('snap', !!onStep);
+  el.style.left = `${e.clientX - r.left + 16}px`; el.style.top = `${e.clientY - r.top + 12}px`;
+  el.classList.remove('hidden');
+}
 /** a closed tab: nothing of the placement state may keep it (or its geometry) */
 function forgetPlacement(tab) {
+  if (place.placing && place.placing.tab === tab) { for (const p of place.placing.parts) p.placing = false; place.placing = null; }
   if (place.tab === tab) { endGizmoDrag(); place.tab = null; place.list = []; place.key = ''; place.dirty.clear(); }
   if (place.entered && place.entered.tab === tab) place.entered = null;
   if (place.selTab === tab) { place.selTab = null; place.selKey = ''; }
@@ -3963,7 +4176,7 @@ function moveGesture(tab, D) {
 }
 const gestureOn = (tab) => !!place.gesture && place.gesture.tab === tab;
 function beginGesture(tab, list) {
-  place.gesture = { tab, start: new Map(list.map((p) => [p, p.T ? p.T.clone() : null])),  moved: new Set() };
+  place.gesture = { tab, undoSnap: undoState(tab), start: new Map(list.map((p) => [p, p.T ? p.T.clone() : null])),  moved: new Set() };
 }
 function endGesture() {
   const g = place.gesture;
@@ -3996,11 +4209,13 @@ function endGesture() {
   if (back.length) partsMoved(g.tab, back); // still in the gesture: nothing is dropped for these
   place.gesture = null;
   // moved: picks and measurements go that their parts moved away from (each by the pose it was made on)
+  if (real.size && !g.tab.undoBusy) { pushUndo(g.tab, g.undoSnap); g.tab.undoKey = null; } // one undo step
   dropStale(g.tab, real);
 }
 tc.addEventListener('dragging-changed', (ev) => {
   if (ev.value) { place.moved = false; if (place.tab && place.list.length) beginGesture(place.tab, place.list); return; }
   ring = null;
+  showRingAngle(null);
   if (place.moved) flushGizmo(); // a click on a handle moves nothing (and keeps the measurements)
   dragPtr = null;
   endGesture();
@@ -4099,6 +4314,7 @@ function applyPlaceInputs() {
   }
   place.dirty.clear();
   if (!changed) { syncPlaceUI(); return; }
+  record(tab);
   const ref = place.list[0], cur = placeOf(ref);
   // only X / Y / Z changed: the orientation stays exactly as it is
   const T = turned ? placementMatrix(v, place.c0)
@@ -4115,6 +4331,7 @@ $('btnPlaceRot').onclick = () => { place.mode = 'rotate'; syncPlaceUI(); };
 $('btnPlaceReset').onclick = () => {
   endDrags();
   if (!active) return;
+  if (place.list.some((p) => p.T)) record(active);
   resetPlacement(active, place.list);
   place.key = ''; // the parts of a group may now lie differently from each other: the pivot is derived again
   syncPlaceUI();
@@ -4144,7 +4361,7 @@ viewportEl.addEventListener('pointerdown', (e) => {
     return;
   }
   const tab = active;
-  if (mode !== 'move' || e.target !== canvas || !tab || tab.loading || planeDrag) return;
+  if (mode !== 'move' || e.target !== canvas || !tab || tab.loading || planeDrag || place.placing) return;
   if (e.pointerType === 'touch' && touchIds.size && tc.enabled) { // a second finger: two-finger view, handles off
     tc.enabled = false; place.tcOff = true;
     return;
@@ -4244,6 +4461,7 @@ window.addEventListener('keydown', (e) => {
     if (!$('help').classList.contains('hidden')) { $('help').classList.add('hidden'); return; }
     if (!$('updateDlg').classList.contains('hidden')) { if (!updBusy) $('updateDlg').classList.add('hidden'); return; }
     if (!$('dxfDlg').classList.contains('hidden')) { closeDxfDialog(); return; }
+    if (place.placing) { cancelPlacing(); return; }
     if (active?.pending) cancelPending();
     else if (active?.entities?.length) setEntities(active, []);
     else if (mode !== 'select') setMode('select');
@@ -4256,6 +4474,8 @@ window.addEventListener('keydown', (e) => {
     else if (e.ctrlKey && k === '3') setView(active, 'left');
     else if (e.ctrlKey && k === '7') setView(active, 'bottom');
     else if (e.ctrlKey && k === 'a') { e.preventDefault(); selectParts(active.parts.filter((p) => p.visible)); }
+    else if (e.ctrlKey && k === 'z') { e.preventDefault(); if (e.shiftKey) redo(active); else undo(active); }
+    else if (e.ctrlKey && k === 'y') { e.preventDefault(); redo(active); }
     return;
   }
   switch (k) {
@@ -4280,12 +4500,13 @@ window.addEventListener('keydown', (e) => {
     case 'c':
       if (!e.shiftKey) return;
       cancelPending();
+      if (active.measures.length) record(active);
       clearMeasures(active);
       if (active.entities) setEntities(active, []);
       selectParts([]);
       break;
     case 'delete': case 'backspace':
-      if (active.measures.length) removeMeasure(active, active.measures[active.measures.length - 1]);
+      if (active.measures.length) { record(active); removeMeasure(active, active.measures[active.measures.length - 1]); }
       break;
     default: return;
   }
@@ -4694,6 +4915,7 @@ async function runCommand(cmd, a, run = { cancelled: false, onCancel: [] }) {
       const t = cmdTab(a.tab), R = t.robot;
       if (!R) throw new Error(`${t.name}: 로봇(URDF) 탭이 아닙니다.`);
       const vals = a.values || {};
+      record(t); // one undo step (a request that throws below leaves an empty one: harmless)
       for (const n of Object.keys(vals)) { // check everything before changing anything
         const j = R.byName.get(n);
         if (!j || j.type === 'fixed') throw new Error(`움직일 수 있는 관절이 아닙니다: ${n}`);
@@ -4733,6 +4955,7 @@ async function runCommand(cmd, a, run = { cancelled: false, onCancel: [] }) {
     case 'visibility': {
       const t = cmdTab(a.tab);
       const act = a.action || 'show';
+      record(t);
       if (act === 'all') setVisible(t, t.parts, true);
       else {
         const list = cmdParts(t, a.parts);
@@ -4958,7 +5181,10 @@ window.__sv = {
   snapHit, applySection, sectionHandleAt, fitCylinderFace, workerAssetsReady, poseRobot,
   // adding parts and placing them
   importResult: (tab, name, result) => addImported(tab, name, result), setPlacement, resetPlacement, placementValues, placementMatrix,
-  get place() { return place; }, get gizmo() { return tc; }, get ring() { return ring; }, gizmoTarget, flushGizmo, syncPlaceUI, importBuffer, openFiles,
+  get place() { return place; }, get gizmo() { return tc; }, get ring() { return ring; }, undo: () => undo(active), redo: () => redo(active),
+  /** an add being placed: put down with the file origin at p ([x, y, z]; null: where the file put it) */
+  placeAt: (p) => { if (!place.placing) return false; movePlacing(p ? new THREE.Vector3(...p) : new THREE.Vector3()); commitPlacing(); return true; },
+  cancelPlacing: () => cancelPlacing(), gizmoTarget, flushGizmo, syncPlaceUI, importBuffer, openFiles,
   faceData, faceMeasure, setVisible, autoFlip, axisRange, requestRender, viewCam, describeEntity, setEntities, viewNormalTo, faceOutline, dxfText, openDxfDialog, actionFace, closestBetween, faceFrame, measurePair,
   get persistentGeometries() { let n = 0; originScene.traverse((o) => { if (o.geometry) n++; }); return n; },
   get tabs() { return tabs; }, get active() { return active; }, THREE, renderer, controls, setView, setMode, selectParts, pick, pool,

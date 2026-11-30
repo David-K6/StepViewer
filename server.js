@@ -261,9 +261,102 @@ function saveExport(body) {
   log('saved export', file);
   return { ok: true, path: file };
 }
+// ---- native dialogs (Windows) ----
+// A new PowerShell for each dialog takes 1-2 s to start .NET and load Windows Forms before anything shows. One hidden
+// PowerShell is kept ready instead (started a little after the server, and again after each dialog it served): it
+// reads one request per line (JSON) and answers with one line. Its owner window (needed to come to the front) is
+// borderless and fully transparent. When it is not available the one-shot way below is used.
+const DIALOG_HOST = [
+  '$ErrorActionPreference = "Stop"',
+  '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+  '[Console]::InputEncoding = [Text.Encoding]::UTF8',
+  'Add-Type -AssemblyName System.Windows.Forms',
+  '[System.Windows.Forms.Application]::EnableVisualStyles()',
+  '[Console]::Out.WriteLine("READY"); [Console]::Out.Flush()',
+  'while ($true) {',
+  '  $line = [Console]::In.ReadLine()',
+  '  if ($line -eq $null) { break }',
+  '  $r = @{ ok = $false; cancel = $false; paths = @() }',
+  '  $o = $null',
+  '  try {',
+  '    $q = $line | ConvertFrom-Json',
+  '    if ($q.kind -eq "ping") { $r.ok = $true; [Console]::Out.WriteLine((ConvertTo-Json -InputObject $r -Compress)); [Console]::Out.Flush(); continue }',
+  '    $o = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; FormBorderStyle = "None"; Opacity = 0; Width = 1; Height = 1; StartPosition = "CenterScreen" }',
+  '    $o.Show(); $o.Activate()',
+  '    if ($q.kind -eq "files") {',
+  '      $d = New-Object System.Windows.Forms.OpenFileDialog',
+  '      $d.Title = $q.title; $d.Multiselect = $true; $d.Filter = $q.filter',
+  '      if ($q.dir -and (Test-Path -LiteralPath $q.dir)) { $d.InitialDirectory = $q.dir }',
+  '      if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { $r.ok = $true; $r.paths = @($d.FileNames) } else { $r.cancel = $true }',
+  '    } else {',
+  '      $d = New-Object System.Windows.Forms.FolderBrowserDialog',
+  '      $d.Description = $q.title; $d.ShowNewFolderButton = $true',
+  '      if ($q.dir -and (Test-Path -LiteralPath $q.dir)) { $d.SelectedPath = $q.dir }',
+  '      if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { $r.ok = $true; $r.paths = @($d.SelectedPath) } else { $r.cancel = $true }',
+  '    }',
+  '    $d.Dispose()',
+  '  } catch { $r.error = "$_" } finally { if ($o) { $o.Close(); $o.Dispose() } }',
+  '  [Console]::Out.WriteLine((ConvertTo-Json -InputObject $r -Compress)); [Console]::Out.Flush()',
+  '}',
+].join('\n');
+let dlgHost = null; // { child, ready: Promise<boolean>, waiting: resolve fn of the request in flight }
+function startDialogHost() {
+  if (process.platform !== 'win32') return null;
+  if (dlgHost && !dlgHost.dead) return dlgHost;
+  let child;
+  try {
+    child = spawn('powershell.exe', ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(DIALOG_HOST, 'utf16le').toString('base64')],
+      { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  } catch { return null; }
+  const h = { child, dead: false, waiting: null, buf: '' };
+  let ready;
+  h.ready = new Promise((res) => { ready = res; });
+  const timer = setTimeout(() => ready(false), 20000);
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (c) => {
+    h.buf += c;
+    let i;
+    while ((i = h.buf.indexOf('\n')) >= 0) {
+      const line = h.buf.slice(0, i).trim();
+      h.buf = h.buf.slice(i + 1);
+      if (line === 'READY') { clearTimeout(timer); ready(true); continue; }
+      const w = h.waiting;
+      h.waiting = null;
+      if (!w) continue;
+      try { w(JSON.parse(line)); } catch { w(null); }
+    }
+  });
+  const gone = () => { h.dead = true; clearTimeout(timer); ready(false); if (h.waiting) { const w = h.waiting; h.waiting = null; w(null); } if (dlgHost === h) dlgHost = null; };
+  child.once('error', gone);
+  child.once('exit', gone);
+  child.stdin.on('error', () => { /* it went away: 'exit' handles it */ });
+  return (dlgHost = h);
+}
+/** one dialog through the ready host: { ok, cancel, paths } or null (host not available, failed) */
+async function hostDialog(req) {
+  const h = startDialogHost();
+  if (!h || !(await h.ready) || h.dead || h.waiting) return null;
+  const answer = await new Promise((res) => {
+    h.waiting = res;
+    try { h.child.stdin.write(JSON.stringify(req) + '\n'); } catch { h.waiting = null; res(null); }
+  });
+  if (!answer || answer.error) return null;
+  return answer;
+}
+if (process.platform === 'win32' && !process.env.STEPVIEWER_NO_DIALOG_HOST) {
+  // ready before the first click (it stays idle, hidden, until a dialog is asked for)
+  setTimeout(() => { if (!MCP_MODE && !process.env.STEPVIEWER_NO_BROWSER) startDialogHost(); }, 1500).unref();
+  process.on('exit', () => { if (dlgHost) try { dlgHost.child.kill(); } catch { /* gone */ } });
+}
+
 /** native folder picker (Windows); resolves to the chosen folder or null */
-function pickFolder(initial) {
-  if (process.platform !== 'win32') return Promise.resolve(null);
+async function pickFolder(initial) {
+  if (process.platform !== 'win32') return null;
+  const r = await hostDialog({ kind: 'folder', title: '저장할 폴더를 선택하세요', dir: initial || '' });
+  if (r) return r.ok && r.paths[0] ? r.paths[0] : null;
+  return pickFolderOnce(initial);
+}
+function pickFolderOnce(initial) {
   // the initial folder goes through the environment, never into the script text
   const script = [
     '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
@@ -272,7 +365,7 @@ function pickFolder(initial) {
     "$d.Description = '저장할 폴더를 선택하세요'",
     '$d.ShowNewFolderButton = $true',
     'if ($env:SV_INITIAL -and (Test-Path -LiteralPath $env:SV_INITIAL)) { $d.SelectedPath = $env:SV_INITIAL }',
-    '$o = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; Width = 1; Height = 1; StartPosition = "CenterScreen" }',
+    '$o = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; FormBorderStyle = "None"; Opacity = 0; Width = 1; Height = 1; StartPosition = "CenterScreen" }',
     '$o.Show(); $o.Activate()',
     'if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }',
     '$o.Close()',
@@ -295,8 +388,19 @@ function pickFolder(initial) {
  *  files next to the opened one (assembly parts, URDF meshes) can be found. Resolves to
  *  { paths: [...] } (empty when cancelled), or null when no dialog could be shown. */
 let lastPickDir = '', pickOpen = false;
-function pickFiles() {
-  if (process.platform !== 'win32') return Promise.resolve(null);
+const PICK_FILTER = 'CAD 파일|*.step;*.stp;*.iges;*.igs;*.brep;*.brp;*.sldprt;*.sldasm;*.x_t;*.xmt_txt;*.urdf;*.stl;*.obj|모든 파일|*.*';
+async function pickFiles() {
+  if (process.platform !== 'win32') return null;
+  const r = await hostDialog({ kind: 'files', title: 'CAD 파일 열기', filter: PICK_FILTER, dir: lastPickDir });
+  if (r) {
+    if (!r.ok) return { paths: [] };
+    const paths = (r.paths || []).filter(Boolean);
+    if (paths.length) lastPickDir = path.dirname(paths[0]);
+    return { paths };
+  }
+  return pickFilesOnce();
+}
+function pickFilesOnce() {
   const script = [
     '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
     'Add-Type -AssemblyName System.Windows.Forms',
@@ -305,7 +409,7 @@ function pickFiles() {
     '$d.Multiselect = $true',
     "$d.Filter = 'CAD 파일|*.step;*.stp;*.iges;*.igs;*.brep;*.brp;*.sldprt;*.sldasm;*.x_t;*.xmt_txt;*.urdf;*.stl;*.obj|모든 파일|*.*'",
     'if ($env:SV_INITIAL -and (Test-Path -LiteralPath $env:SV_INITIAL)) { $d.InitialDirectory = $env:SV_INITIAL }',
-    '$o = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; Width = 1; Height = 1; StartPosition = "CenterScreen" }',
+    '$o = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; FormBorderStyle = "None"; Opacity = 0; Width = 1; Height = 1; StartPosition = "CenterScreen" }',
     '$o.Show(); $o.Activate()',
     // the result is written only once ShowDialog returned: a dialog that failed leaves no marker
     'if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write("OK"); foreach ($f in $d.FileNames) { [Console]::Out.Write("`n" + $f) } } else { [Console]::Out.Write("CANCEL") }',

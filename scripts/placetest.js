@@ -93,6 +93,11 @@ function pngPixel(buf) {
     await addFiles([blockFile]);
     await page.waitForFunction((n) => window.__sv.active.parts.length > n && !window.__sv.active.imports, { timeout: 60000 }, n0);
     await frame();
+    // the added part follows the cursor (its file's origin under the pointer), half transparent, until a click
+    const fol = await ev(() => { const t = window.__sv.active, p = t.parts[t.parts.length - 1]; return { placing: !!window.__sv.place.placing, op: p.material.opacity, sel: t.selection.size }; });
+    check(fol.placing && Math.abs(fol.op - 0.5) < 1e-6 && fol.sel === 0, 'an added part follows the cursor at 50 % opacity (not selected yet)', JSON.stringify(fol));
+    await ev(() => window.__sv.placeAt(null)); // put down where its file put it
+    await frame();
     const st = await ev(() => {
       const t = window.__sv.active, p = t.parts[t.parts.length - 1];
       return { tabs: window.__sv.tabs.length, parts: t.parts.length, name: p.name, inRoot: t.rootNode.children.some((c) => c.part === p),
@@ -349,6 +354,7 @@ function pngPixel(buf) {
     const nb = await ev(() => window.__sv.active.parts.length);
     await addFiles([far1File, far2File]);
     await page.waitForFunction((n) => window.__sv.active.parts.length === n + 2 && !window.__sv.active.imports, { timeout: 60000 }, nb);
+    await ev(() => window.__sv.placeAt(null));
     await frame();
     const batch = await ev(() => { const t = window.__sv.active; return { sel: [...t.selection].map((p) => p.name).sort(), cmax: t.section.c.max, ortho: t.isOrtho }; });
     check(JSON.stringify(batch.sel) === '["far1","far2"]', 'two files added together are both selected', JSON.stringify(batch.sel));
@@ -1327,6 +1333,7 @@ function pngPixel(buf) {
         const m = await ev(() => window.__sv.active.parts.length);
         await addFiles([f]);
         await page.waitForFunction((m) => window.__sv.active.parts.length === m + 1 && !window.__sv.active.imports, { timeout: 30000 }, m);
+        await ev(() => window.__sv.placeAt(null));
       }
       if (!(await ev(() => window.__sv.active.isOrtho))) { await ev(() => document.activeElement && document.activeElement.blur()); await page.keyboard.press('p'); }
       check(await ev(() => window.__sv.active.isOrtho), 'the new tab is orthographic');
@@ -2012,6 +2019,125 @@ function pngPixel(buf) {
       });
       const r = await covered(-1048576.046875, [-1, 1, -1048576.046875]);
       check(r.face && r.handle, 'a face placed exactly on the plane at -1,048,576.046875 mm (stored rounded): the plane handle takes it', JSON.stringify(r));
+      await closeTab();
+    }
+    const ctrlZ = async (shift = false) => {
+      await ev(() => document.activeElement && document.activeElement.blur && document.activeElement.blur());
+      await page.keyboard.down('Control'); if (shift) await page.keyboard.down('Shift');
+      await page.keyboard.press('KeyZ');
+      if (shift) await page.keyboard.up('Shift'); await page.keyboard.up('Control');
+      await frame();
+    };
+    { // adding a part: a click puts its file origin under the pointer; undo / redo of the add; Esc cancels an add
+      await openTab(ccubeFile, []);
+      await ev(() => { const sv = window.__sv, t = sv.active; sv.setView(t, 'top', false); sv.setView(t, 'fit', false); sv.requestRender(); });
+      await frame(); await frame();
+      const n1 = await ev(() => window.__sv.active.parts.length);
+      await addFiles([blockFile]);
+      await page.waitForFunction((n) => window.__sv.active.parts.length === n + 1 && !window.__sv.active.imports, { timeout: 30000 }, n1);
+      const [cx, cy] = await scr([1, 1, 5]); // on the cube's top face
+      await page.mouse.move(cx + 20, cy); await frame(); await page.mouse.move(cx, cy); await frame(); await frame();
+      const follow = await ev(() => { const p = window.__sv.active.parts[1]; return p.T ? p.T.elements.slice(12, 15) : null; });
+      await page.mouse.click(cx, cy); await frame();
+      const put = await ev(() => {
+        const sv = window.__sv, t = sv.active, p = t.parts[1];
+        return { min: p.box.min.toArray(), op: p.material.opacity, sel: [...t.selection].map((q) => q.name), mode: document.querySelector('#toolbar [data-mode].active').dataset.mode, placing: !!sv.place.placing };
+      });
+      check(follow && near(follow[2], 5, 1e-3) && near(put.min[2], 5, 1e-3) && near(put.min[0], follow[0], 1e-6) && put.op === 1 && put.sel[0] === 'block' && put.mode === 'move' && !put.placing,
+        'a click puts the added part down with its file origin at the point under the pointer (on the face), opaque, selected, in the move mode', JSON.stringify({ follow, ...put }));
+      await ctrlZ();
+      const u1 = await ev(() => ({ n: window.__sv.active.parts.length, tree: [...document.querySelectorAll('#tree .tnode .tname')].some((e) => e.textContent === 'block') }));
+      await ctrlZ(true);
+      const r1 = await ev(() => { const t = window.__sv.active; return { n: t.parts.length, min: t.parts[1] && t.parts[1].box.min.toArray() }; });
+      check(u1.n === n1 && !u1.tree && r1.n === n1 + 1 && near(r1.min[2], 5, 1e-3), 'Ctrl+Z takes an added part out again (and from the tree), Ctrl+Shift+Z brings it back where it was put', JSON.stringify({ u1, r1 }));
+      // Esc while it follows the cursor: not added
+      await addFiles([blockFile]);
+      await page.waitForFunction((n) => window.__sv.active.parts.length === n + 2 && !window.__sv.active.imports, { timeout: 30000 }, n1);
+      await ev(() => document.activeElement && document.activeElement.blur && document.activeElement.blur());
+      await page.keyboard.press('Escape'); await frame();
+      const esc = await ev(() => ({ n: window.__sv.active.parts.length, placing: !!window.__sv.place.placing }));
+      check(esc.n === n1 + 1 && !esc.placing, 'Esc while an added part follows the cursor: it is not added', JSON.stringify(esc));
+      await closeTab();
+    }
+    { // undo / redo of placement values: 10 steps back, then forward; a new action drops what could be redone
+      await openTab(ccubeFile, []);
+      await ev(() => { const sv = window.__sv, t = sv.active; sv.setMode('move'); sv.selectParts([t.parts[0]]); sv.syncPlaceUI(); });
+      for (let k = 1; k <= 12; k++) await setVal('x', k);
+      const cx = () => ev(() => { const sv = window.__sv; return sv.active.parts[0].box.getCenter(new sv.THREE.Vector3()).x; });
+      for (let k = 0; k < 10; k++) await ctrlZ();
+      const after10 = await cx();
+      await ctrlZ(); // an 11th: nothing more to undo
+      const after11 = await cx();
+      for (let k = 0; k < 3; k++) await ctrlZ(true);
+      const redo3 = await cx();
+      await setVal('y', 1); // a new action: nothing to redo any more
+      await ctrlZ(true);
+      const r = { after10, after11, redo3, now: await cx() };
+      check(near(after10, 2, 1e-9) && near(after11, 2, 1e-9) && near(redo3, 5, 1e-9) && near(r.now, 5, 1e-9), 'Ctrl+Z undoes up to 10 placement steps, Ctrl+Shift+Z redoes them, a new action ends redo', JSON.stringify(r));
+      await closeTab();
+    }
+    { // undo of a measurement, of hiding, of a handle drag; the ring catches on 5 degree steps
+      await openTab(ccubeFile, []);
+      const m = await ev(async () => {
+        const sv = window.__sv, t = sv.active, p = t.parts[0], V = sv.THREE.Vector3;
+        sv.setView(t, 'top', false); sv.setView(t, 'fit', false); sv.requestRender();
+        await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+        const r = sv.renderer.domElement.getBoundingClientRect(), q = new V(1, 1, 5).project(t.camera);
+        sv.setMode('select'); sv.selectParts([p]);
+        const h = sv.pick({ clientX: r.left + (q.x + 1) / 2 * r.width, clientY: r.top + (1 - q.y) / 2 * r.height });
+        if (h && h.part === p) sv.faceMeasure(t, h);
+        return t.measures.length;
+      });
+      await ctrlZ();
+      const mu = await ev(() => window.__sv.active.measures.length);
+      await ctrlZ(true);
+      const mr = await ev(() => window.__sv.active.measures.length);
+      check(m === 1 && mu === 0 && mr === 1, 'Ctrl+Z removes a measurement just made, Ctrl+Shift+Z brings it back', JSON.stringify({ m, mu, mr }));
+      await ev(() => { const sv = window.__sv; sv.selectParts([sv.active.parts[0]]); });
+      await ev(() => document.activeElement && document.activeElement.blur && document.activeElement.blur());
+      await page.keyboard.press('KeyH'); await frame();
+      const hid = await ev(() => window.__sv.active.parts[0].visible);
+      await ctrlZ();
+      const shown = await ev(() => window.__sv.active.parts[0].visible);
+      check(hid === false && shown === true, 'Ctrl+Z shows a part that was just hidden', JSON.stringify({ hid, shown }));
+      // a handle drag is one step (and the measurement it removed comes back with it)
+      await ev(() => { const sv = window.__sv, t = sv.active; sv.setMode('move'); sv.selectParts([t.parts[0]]); sv.syncPlaceUI(); });
+      await frame(); await frame();
+      const ax = await arrowX();
+      if (ax) {
+        await page.mouse.move(...ax); await page.mouse.down();
+        for (let k = 1; k <= 6; k++) { await page.mouse.move(ax[0] + k * 8, ax[1]); await frame(); }
+        await page.mouse.up(); await frame();
+        const moved = await ev(() => ({ T: !!window.__sv.active.parts[0].T, n: window.__sv.active.measures.length }));
+        await ctrlZ();
+        const back = await ev(() => ({ T: window.__sv.active.parts[0].T, n: window.__sv.active.measures.length }));
+        check(moved.T && moved.n === 0 && !back.T && back.n === 1, 'a handle drag is one undo step: Ctrl+Z puts the part back and its measurement with it', JSON.stringify({ moved, back: { T: !!back.T, n: back.n } }));
+      } else check(false, 'the X arrow for the drag undo');
+      // the Z ring from the top: a turn within 0.5 degree of a 5 degree step catches on it
+      await ev(() => document.getElementById('btnPlaceRot').click()); await frame(); await frame();
+      const [rx, ry] = await scr(await ev(() => window.__sv.gizmoTarget.position.toArray()));
+      const at = (R, deg) => [rx + R * Math.cos(deg * Math.PI / 180), ry - R * Math.sin(deg * Math.PI / 180)];
+      let R0 = 0;
+      for (let R = 20; R < 300 && !R0; R += 3) { await page.mouse.move(...at(R, -30)); await frame(); if ((await ev(() => window.__sv.gizmo.axis)) === 'Z') R0 = R; }
+      const turn = async (to) => {
+        await page.mouse.move(...at(R0, -30)); await frame();
+        await page.mouse.down();
+        for (let a = -30; a < -30 + to; a += 1) await page.mouse.move(...at(R0, a));
+        await page.mouse.move(...at(R0, -30 + to)); await frame();
+        const tip = await ev(() => { const e = document.getElementById('ringAngle'); return { text: e.textContent, snap: e.classList.contains('snap'), shown: !e.classList.contains('hidden') }; });
+        await page.mouse.up(); await frame();
+        const M = await ev(() => { const p = window.__sv.active.parts[0]; return p.T ? p.T.elements.slice() : [1, 0]; });
+        return { yaw: Math.atan2(M[1], M[0]) * 180 / Math.PI, tip };
+      };
+      if (R0) {
+        const a = await turn(29.7);
+        await ev(() => { const sv = window.__sv, t = sv.active; sv.resetPlacement(t, [t.parts[0]]); sv.syncPlaceUI(); });
+        await frame(); await frame();
+        const b = await turn(27.3);
+        check(Math.abs(a.yaw - 30) < 1e-9 && a.tip.shown && a.tip.snap && a.tip.text === '+30.0°' && Math.abs(b.yaw - 27.3) < 0.3 && !b.tip.snap,
+          'the ring catches on 5° steps within 0.5° (29.7° → 30° exactly, 27.3° stays), with the angle shown at the pointer', JSON.stringify({ a, b }));
+      } else check(false, 'the Z ring for the 5° steps');
+      await ev(() => document.getElementById('btnPlaceMove').click());
       await closeTab();
     }
     { // a cube 1 km up, kept above a plane two float32 steps (0.125 mm) under its top: the top face covers the handle
