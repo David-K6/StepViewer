@@ -146,10 +146,10 @@ function fk(text, values) { // -> link -> { R, t (mm) }
   const pick = (paths) => fetch(`http://127.0.0.1:${PORT}/api/rpc`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-StepViewer': '1' }, body: JSON.stringify({ cmd: 'open', args: { paths } }) });
   try {
     srv = spawn(process.execPath, [path.join(root, 'server.js'), `--port=${PORT}`], {
-      env: { ...process.env, STEPVIEWER_NO_BROWSER: '1', STEPVIEWER_KEEPALIVE: '1' }, stdio: 'pipe' });
+      env: { ...process.env, STEPVIEWER_NO_BROWSER: '1', STEPVIEWER_KEEPALIVE: '1', STEPVIEWER_PARENT_PID: String(process.pid) }, stdio: 'pipe' });
     await wait(600);
     profile = fs.mkdtempSync(path.join(os.tmpdir(), 'sv-urdf-prof-'));
-    browser = await puppeteer.launch({ executablePath: EDGE, headless: 'new', userDataDir: profile,
+    browser = await puppeteer.launch({ executablePath: EDGE, headless: 'new', pipe: true, userDataDir: profile,
       args: ['--use-angle=d3d11', '--enable-webgl', '--ignore-gpu-blocklist', '--window-size=1500,950'] });
     const page = await browser.newPage();
     await page.setViewport({ width: 1500, height: 950 });

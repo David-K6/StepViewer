@@ -43,12 +43,12 @@ function rawPost(p, headers, port = PORT, method = 'POST') {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sv-mcp-'));
   const robot = makeRobot(tmp);
   const real = process.argv[2] ? path.resolve(process.argv[2]) : null;
-  const env = { ...process.env, STEPVIEWER_NO_BROWSER: '1', STEPVIEWER_KEEPALIVE: '1' };
+  const env = { ...process.env, STEPVIEWER_NO_BROWSER: '1', STEPVIEWER_KEEPALIVE: '1', STEPVIEWER_PARENT_PID: String(process.pid) };
   let srv = null, mcp = null, browser = null;
   try {
     srv = spawn(process.execPath, [path.join(root, 'server.js'), `--port=${PORT}`], { env, stdio: 'ignore' });
     for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${PORT}/api/hello`); break; } catch { await wait(150); } }
-    browser = await puppeteer.launch({ executablePath: EDGE, headless: 'new', userDataDir: fs.mkdtempSync(path.join(tmp, 'prof-')),
+    browser = await puppeteer.launch({ executablePath: EDGE, headless: 'new', pipe: true, userDataDir: fs.mkdtempSync(path.join(tmp, 'prof-')),
       args: ['--use-angle=d3d11', '--enable-webgl', '--ignore-gpu-blocklist'] });
     const page = await browser.newPage();
     const pageErrors = [];

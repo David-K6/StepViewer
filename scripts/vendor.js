@@ -11,6 +11,7 @@ const files = [
   ['three/build/three.module.js', 'three.module.js'],
   ['three/build/three.core.js', 'three.core.js'],
   ['three/examples/jsm/controls/OrbitControls.js', 'addons/OrbitControls.js'],
+  ['three/examples/jsm/controls/TransformControls.js', 'addons/TransformControls.js'],
   ['three/examples/jsm/renderers/CSS2DRenderer.js', 'addons/CSS2DRenderer.js'],
   ['three-mesh-bvh/build/index.module.js', 'three-mesh-bvh.module.js'],
   ['occt-import-js/dist/occt-import-js.js', 'occt-import-js.js'],

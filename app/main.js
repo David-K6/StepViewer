@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/OrbitControls.js';
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/CSS2DRenderer.js';
-import { computeBoundsTree, disposeBoundsTree, acceleratedRaycast } from 'three-mesh-bvh';
+import { TransformControls } from 'three/addons/TransformControls.js';
+import { computeBoundsTree, disposeBoundsTree, acceleratedRaycast, INTERSECTED, NOT_INTERSECTED } from 'three-mesh-bvh';
 
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
 THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
@@ -9,6 +10,7 @@ THREE.Mesh.prototype.raycast = acceleratedRaycast;
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 
 const $ = (id) => document.getElementById(id);
+let placeReady = false; // set at the end of the placement section (syncPlaceUI may be called before that)
 const fmt = (v, d = 3) => (Math.abs(v) < 1e-9 ? 0 : v).toFixed(d);
 const DEFAULT_COLOR = [0.72, 0.75, 0.8];
 // Highlights tint the part's own color: an added emissive alone does nothing on white/very bright parts.
@@ -205,6 +207,7 @@ function createTab(name) {
     edgeObjs: [], edgeDirty: true,
     clipPlanes: [], section: null, sectionPlaneObjs: new THREE.Group(), caps: [],
     measures: [], pending: null, expanded: new Set(), loadInfo: '',
+    imports: 0, importJobs: new Set(), // parts being added from other files (see importBuffer)
   };
   tab.camera = tab.persp;
   tab.scene.add(tab.model);
@@ -230,7 +233,7 @@ function renderTabs() {
     const d = document.createElement('div');
     d.className = 'tab' + (t === active ? ' active' : '');
     d.title = t.name + (t.loadInfo ? '\n' + t.loadInfo : '');
-    if (t.loading) d.appendChild(Object.assign(document.createElement('span'), { className: 'mini-spin' }));
+    if (t.loading || t.imports) d.appendChild(Object.assign(document.createElement('span'), { className: 'mini-spin' }));
     d.appendChild(Object.assign(document.createElement('span'), { className: 'name', textContent: t.name }));
     const x = Object.assign(document.createElement('button'), { className: 'x', textContent: '×', title: '닫기 (Ctrl+W)' });
     x.onclick = (e) => { e.stopPropagation(); closeTab(t); };
@@ -246,6 +249,7 @@ function renderTabs() {
 /** @param force also when tab is already active (closeTab: no tab left takes over the screen) */
 function activateTab(tab, force = false) {
   if (active === tab && !force) return;
+  if (placeReady) { endGizmoDrag(); if (bodyDrag) endBodyDrag(null, true); down = null; clearTimeout(longPressTimer); }
   closeContextMenu();
   if (camAnim) { camAnim.step(Infinity); camAnim = null; }
   if (active) {
@@ -282,8 +286,15 @@ function closeTab(tab) {
   if (i < 0) return;
   tab.closed = true;
   tabs.splice(i, 1);
+  if (placeReady) forgetPlacement(tab);
+  if (pickInto === tab) pickInto = null;
+  if (dxfJob && dxfJob.tab === tab) closeDxfDialog();
   try {
-    if (tab.loading) { pool.cancel(tab); if (tab.abortLoad) tab.abortLoad(); } // parser job and file downloads
+    if (tab.loading || tab.imports) { // parser jobs and file downloads (its own file and parts being added)
+    pool.cancel(tab);
+    if (tab.abortLoad) tab.abortLoad();
+    for (const j of tab.importJobs) { j.cancelled = true; if (j.abortLoad) j.abortLoad(); }
+  }
     for (const p of tab.parts) {
       p.mesh.geometry.disposeBoundsTree?.();
       p.mesh.geometry.dispose();
@@ -329,7 +340,8 @@ function matchRefName(names, want) {
   }).sort((a, b) => a.length - b.length)[0] || null;
 }
 
-async function openFiles(fileList) {
+/** @param into a loaded tab: the files' parts are added to it (부품 추가) instead of opening as new tabs */
+async function openFiles(fileList, into = null) {
   const files = [...fileList];
   for (const f of files) if (!CAD_EXT.test(f.name)) toast(`지원하지 않는 형식: ${f.name}`, true);
   const cad = files.filter((f) => CAD_EXT.test(f.name));
@@ -350,7 +362,11 @@ async function openFiles(fileList) {
     const hit = matchRefName([...byName.keys()], want);
     return hit ? byName.get(hit).arrayBuffer() : null;
   };
-  for (const f of open) loadBuffer(f.name, () => f.arrayBuffer(), f.size, resolveFile);
+  const batch = { parts: [] }; // the files added together are placed together
+  for (const f of open) {
+    if (into) importBuffer(into, f.name, () => f.arrayBuffer(), f.size, resolveFile, batch);
+    else loadBuffer(f.name, () => f.arrayBuffer(), f.size, resolveFile);
+  }
 }
 
 // ---- parsed-model cache (IndexedDB): reopening the same file skips the expensive OCCT step
@@ -417,17 +433,15 @@ async function contentHash(buffer) {
   } catch { return null; }
 }
 
-async function loadBuffer(name, getBuffer, size, resolveFile = null) {
-  const tab = createTab(name);
-  activateTab(tab);
-  const t0 = performance.now();
-  const timer = setInterval(() => {
-    if (active === tab) $('loadingText').textContent = `${name} 해석 중… ${((performance.now() - t0) / 1000).toFixed(1)}s`;
-  }, 200);
-  try {
+/** read and parse one file: from the parse cache (keyed by content) or by a worker.
+ *  owner: the tab whose closing cancels the parse; job: what getBuffer gets (the new tab, or an import job) to hang
+ *  its download's abort on. -> { result, fromCache, size }, or null when closed or cancelled meanwhile */
+async function parseFile(name, getBuffer, size, resolveFile, owner, job) {
+  const gone = () => owner.closed || job.cancelled;
+  {
     const quality = $('quality').value;
-    const buffer = await getBuffer(tab);
-    if (tab.closed) return tab; // closed while reading: no hashing, no parsing
+    const buffer = await getBuffer(job);
+    if (gone()) return null; // closed while reading: no hashing, no parsing
     if (!size) size = buffer.byteLength;
     // cache key = file content hash (not name/mtime), so different files can never collide
     const hash = await contentHash(buffer);
@@ -441,13 +455,48 @@ async function loadBuffer(name, getBuffer, size, resolveFile = null) {
     // results depending on other files must never come from the cache (older versions could store them)
     if (result && ((result.missing && result.missing.length) || (result.usedSiblings && result.usedSiblings.length) || !cachedGeometryOk(result))) result = null;
     const fromCache = !!result;
-    if (tab.closed) return tab;
+    if (gone()) return null;
     if (!result) {
-      result = await pool.parse(name, buffer, quality, resolveFile, window.__svParseOpts || {}, tab);
+      result = await pool.parse(name, buffer, quality, resolveFile, window.__svParseOpts || {}, owner);
       // results that depend on other files (used or missing ones) change when those files do -> never cache them
-      if (cacheKey && !tab.closed && !(result.usedSiblings && result.usedSiblings.length) && !(result.missing && result.missing.length)) cachePut(cacheKey, result);
+      if (cacheKey && !gone() && !(result.usedSiblings && result.usedSiblings.length) && !(result.missing && result.missing.length)) cachePut(cacheKey, result);
     }
-    if (tab.closed) return tab;
+    if (gone()) return null;
+    return { result, fromCache, size };
+  }
+}
+/** what to tell the user about a parsed file (missing references, skipped geometry, reader warnings) */
+function loadWarnings(name, result) {
+  const missing = result.missing || [];
+  const warn = [];
+  if (result.robot && missing.length) {
+    const list = missing.slice(0, 4).join(', ') + (missing.length > 4 ? ` 외 ${missing.length - 4}개` : '');
+    warn.push(`메시 파일 ${missing.length}개를 찾지 못했습니다 (${list}). URDF와 같은 폴더(또는 패키지의 meshes 폴더)에 두고 '열기' 버튼으로 열거나, 메시 파일을 URDF와 함께 선택·끌어다 놓으세요.`);
+  } else if (missing.length) {
+    const list = missing.slice(0, 4).join(', ') + (missing.length > 4 ? ` 외 ${missing.length - 4}개` : '');
+    warn.push(`표시 데이터가 없는 부품 ${missing.length}개를 건너뛰었습니다 (${list}). 부품(또는 원본 STEP) 파일을 같은 폴더에 두고 열거나, 조립품과 함께 끌어다 놓으세요.`);
+  }
+  if (result.invalidFaces) warn.push(`손상된 표시 데이터 면 ${result.invalidFaces}개를 건너뛰었습니다. 파일이 손상되었을 수 있습니다.`);
+  const xs = result.xtSkipped;
+  if (xs && (xs.faces || xs.bodies)) warn.push(`지원하지 않는 Parasolid 형상이 있어 ${xs.faces ? `면 ${xs.faces}개` : ''}${xs.faces && xs.bodies ? ', ' : ''}${xs.bodies ? `바디 ${xs.bodies}개` : ''}를 표시하지 못했습니다.`);
+  if (result.warnings && result.warnings.length) {
+    console.warn(`[StepViewer] ${name}:\n${result.warnings.join('\n')}`);
+    warn.push(result.warnings.slice(0, 3).join(' / ') + (result.warnings.length > 3 ? ` (외 ${result.warnings.length - 3}건, 콘솔 참조)` : ''));
+  }
+  return warn;
+}
+async function loadBuffer(name, getBuffer, size, resolveFile = null) {
+  const tab = createTab(name);
+  activateTab(tab);
+  const t0 = performance.now();
+  const timer = setInterval(() => {
+    if (active === tab) $('loadingText').textContent = `${name} 해석 중… ${((performance.now() - t0) / 1000).toFixed(1)}s`;
+  }, 200);
+  try {
+    const r = await parseFile(name, getBuffer, size, resolveFile, tab, tab);
+    if (!r) return tab;
+    const { result, fromCache } = r;
+    size = r.size;
     const tParsed = performance.now();
     buildModel(tab, result);
     const tBuilt = performance.now();
@@ -456,21 +505,7 @@ async function loadBuffer(name, getBuffer, size, resolveFile = null) {
     tab.loading = false;
     console.info(`[StepViewer] ${name}: ${tab.loadInfo}`, result.timing);
     tab.missing = result.missing || [];
-    const warn = [];
-    if (result.robot && tab.missing.length) {
-      const list = tab.missing.slice(0, 4).join(', ') + (tab.missing.length > 4 ? ` 외 ${tab.missing.length - 4}개` : '');
-      warn.push(`메시 파일 ${tab.missing.length}개를 찾지 못했습니다 (${list}). URDF와 같은 폴더(또는 패키지의 meshes 폴더)에 두고 '열기' 버튼으로 열거나, 메시 파일을 URDF와 함께 선택·끌어다 놓으세요.`);
-    } else if (tab.missing.length) {
-      const list = tab.missing.slice(0, 4).join(', ') + (tab.missing.length > 4 ? ` 외 ${tab.missing.length - 4}개` : '');
-      warn.push(`표시 데이터가 없는 부품 ${tab.missing.length}개를 건너뛰었습니다 (${list}). 부품(또는 원본 STEP) 파일을 같은 폴더에 두고 열거나, 조립품과 함께 끌어다 놓으세요.`);
-    }
-    if (result.invalidFaces) warn.push(`손상된 표시 데이터 면 ${result.invalidFaces}개를 건너뛰었습니다. 파일이 손상되었을 수 있습니다.`);
-    const xs = result.xtSkipped;
-    if (xs && (xs.faces || xs.bodies)) warn.push(`지원하지 않는 Parasolid 형상이 있어 ${xs.faces ? `면 ${xs.faces}개` : ''}${xs.faces && xs.bodies ? ', ' : ''}${xs.bodies ? `바디 ${xs.bodies}개` : ''}를 표시하지 못했습니다.`);
-    if (result.warnings && result.warnings.length) {
-      console.warn(`[StepViewer] ${name}:\n${result.warnings.join('\n')}`);
-      warn.push(result.warnings.slice(0, 3).join(' / ') + (result.warnings.length > 3 ? ` (외 ${result.warnings.length - 3}건, 콘솔 참조)` : ''));
-    }
+    const warn = loadWarnings(name, result);
     if (warn.length) toast(`${name}: ${warn.join(' / ')}`, true);
     if (active === tab) {
       controls.enabled = true;
@@ -493,9 +528,9 @@ async function loadBuffer(name, getBuffer, size, resolveFile = null) {
 }
 
 
-function buildModel(tab, result) {
-  const parts = [];
-  result.meshes.forEach((m, i) => {
+/** one worker mesh -> a part of tab (mesh in tab.model) */
+function makePart(tab, m, id) {
+  {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(m.position, 3));
     if (m.normal && m.normal.length === m.position.length) geo.setAttribute('normal', new THREE.BufferAttribute(m.normal, 3));
@@ -513,21 +548,44 @@ function buildModel(tab, result) {
     mesh.matrixAutoUpdate = false;
     mesh.visible = !m.hidden;
     const part = {
-      id: i, name: m.name || '', mesh, material: mat, baseColor: mat.color.clone(), rgb, hasVertexColors: !!m.colors,
+      id, name: m.name || '', mesh, material: mat, baseColor: mat.color.clone(), rgb, hasVertexColors: !!m.colors,
       visible: !m.hidden, opacity: m.opacity >= 0 && m.opacity < 1 ? m.opacity : 1, edges: m.edges, faceFirst: m.faceFirst, faceLast: m.faceLast,
       triCount: m.index.length / 3, box: geo.boundingBox.clone(), node: null, adj: null, link: m.link || null,
     };
     mesh.userData.part = part;
     tab.triCount += part.triCount;
     tab.model.add(mesh);
-    parts.push(part);
-  });
+    return part;
+  }
+}
+function buildModel(tab, result) {
+  const parts = result.meshes.map((m, i) => makePart(tab, m, i));
   tab.parts = parts;
   if (result.robot) setupRobot(tab, result.robot, (result.warnings ||= []));
   for (const p of parts) if (p.opacity < 1) applyPart(tab, p);
 
-  // tree
-  const nodes = [];
+  tab.nodes = [];
+  const root = addTree(tab, result.tree, null, parts);
+  if (!root.name) root.name = tab.name;
+  tab.rootNode = root;
+  tab.expanded.add(root.id);
+  let n = root;
+  while (n.children.length === 1 && !n.children[0].part) { n = n.children[0]; tab.expanded.add(n.id); }
+
+  tab.box.makeEmpty();
+  for (const p of parts) tab.box.union(p.box);
+  if (tab.box.isEmpty()) tab.box.set(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
+  tab.diag = tab.box.getSize(new THREE.Vector3()).length() || 1;
+  tab.model.updateMatrixWorld(true);
+  updateGhostState(tab);
+  initSection(tab);
+  tab.edgeDirty = true;
+  setView(tab, 'iso', false);
+}
+/** a file's tree (src, the worker result's tree over `parts`) as model tree nodes below parent (null: it is the
+ *  tab's root). Every new node lists its descendant parts, and so does parent. Returns the top new node. */
+function addTree(tab, src, parent, parts) {
+  const nodes = tab.nodes, first = nodes.length;
   const mk = (name, parent, part = null) => {
     const n = { id: nodes.length, name, parent, children: [], part, partList: [], depth: parent ? parent.depth + 1 : 0 };
     nodes.push(n);
@@ -554,31 +612,16 @@ function buildModel(tab, result) {
     }
     return n;
   };
-  const root = walk(result.tree, null);
-  if (!root.name) root.name = tab.name;
-  // partList (descendant parts) bottom-up
-  for (let i = nodes.length - 1; i >= 0; i--) {
+  const top = walk(src, parent);
+  // partList (descendant parts) bottom-up over the new nodes (the parent's list gets the top node's parts)
+  for (let i = nodes.length - 1; i >= first; i--) {
     const n = nodes[i];
     if (n.part) n.partList.push(n.part);
     if (n.parent) for (const p of n.partList) n.parent.partList.push(p);
   }
-  // parts without a node (should not happen) -> attach to root
-  for (const p of parts) if (!p.node) { p.node = mk(p.name || `Part ${p.id + 1}`, root, p); root.partList.push(p); }
-  tab.nodes = nodes;
-  tab.rootNode = root;
-  tab.expanded.add(root.id);
-  let n = root;
-  while (n.children.length === 1 && !n.children[0].part) { n = n.children[0]; tab.expanded.add(n.id); }
-
-  tab.box.makeEmpty();
-  for (const p of parts) tab.box.union(p.box);
-  if (tab.box.isEmpty()) tab.box.set(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
-  tab.diag = tab.box.getSize(new THREE.Vector3()).length() || 1;
-  tab.model.updateMatrixWorld(true);
-  updateGhostState(tab);
-  initSection(tab);
-  tab.edgeDirty = true;
-  setView(tab, 'iso', false);
+  // parts without a node (should not happen) -> attach to the top node
+  for (const p of parts) if (!p.node) { p.node = mk(p.name || `Part ${p.id + 1}`, top, p); top.partList.push(p); if (parent) parent.partList.push(p); }
+  return top;
 }
 
 // Build BVHs during idle time so picking/hover never stalls later.
@@ -663,6 +706,55 @@ function jointMotion(j, q, out) {
   if (j.type === 'prismatic') { _jT.copy(j.axis).multiplyScalar(q * 1000); return out.makeTranslation(_jT.x, _jT.y, _jT.z); }
   return out.identity();
 }
+/** positions of a part closer than this are the same: its size * 1e-12, and the double rounding of the numbers that
+ *  placed it (its coordinates, its placement's translation: a pivot or a joint far from its vertices) */
+function geoTol(p, M = null) {
+  const b = p.box;
+  if (b.isEmpty()) return 1e-12;
+  const size = b.getSize(_vGeo).length() || 1;
+  const mag = Math.max(Math.abs(b.min.x), Math.abs(b.max.x)) + Math.max(Math.abs(b.min.y), Math.abs(b.max.y)) + Math.max(Math.abs(b.min.z), Math.abs(b.max.z));
+  const e = M ? M.elements : null, t = e ? Math.abs(e[12]) + Math.abs(e[13]) + Math.abs(e[14]) : 0;
+  return size * 1e-12 + (mag + t) * 4e-15;
+}
+const _vGeo = new THREE.Vector3();
+/** Picks and measurements remember the pose of each part they were made on (stamped just before that part is placed
+ *  again: until then it was where they were made). One goes when a part of it has moved, since then, by more than the
+ *  rounding of the numbers involved: the largest displacement of a rigid motion over a part is at a corner of its
+ *  (local) box. Each by its own pose: one made later, after a small move, is judged from there. */
+function stampPoses(tab, p) {
+  const cur = () => (p.placeM || _I4).clone();
+  for (const x of tab.entities || []) if (x.part === p && !x.pose) x.pose = cur();
+  for (const m of tab.measures) if (m.parts && [...m.parts].includes(p)) { m.poses ||= new Map(); if (!m.poses.has(p)) m.poses.set(p, cur()); }
+  const pd = tab.pending;
+  if (pd && pd.parts.includes(p)) { pd.poses ||= new Map(); if (!pd.poses.has(p)) pd.poses.set(p, cur()); }
+}
+/** corners of a part's box in the coordinates its placement applies to (computed once) */
+function localCorners(p) {
+  if (p.lcorners) return p.lcorners;
+  const pos = p.local ? p.local.pos : p.mesh.geometry.getAttribute('position').array, b = new THREE.Box3();
+  for (let i = 0; i < pos.length; i += 3) b.expandByPoint(_vGeo.set(pos[i], pos[i + 1], pos[i + 2]));
+  return (p.lcorners = b.isEmpty() ? [] : boxCorners(b));
+}
+/** has part p moved, since pose M0, by more than rounding? */
+function movedSince(p, M0) {
+  if (!M0) return true;
+  const M = p.placeM || _I4, tol = Math.max(geoTol(p, M0), geoTol(p, M));
+  const a = new THREE.Vector3(), b = new THREE.Vector3();
+  return localCorners(p).some((c) => a.copy(c).applyMatrix4(M).distanceTo(b.copy(c).applyMatrix4(M0)) > tol);
+}
+/** the picks and measurements (finished, pending) of parts ps that those parts moved away from */
+function dropStale(tab, ps) {
+  if (!ps.size) return;
+  const stale = (poses, parts) => parts.some((p) => ps.has(p) && movedSince(p, poses && poses.get(p)));
+  if (tab.entities && tab.entities.some((x) => ps.has(x.part))) {
+    const keep = tab.entities.filter((x) => !(ps.has(x.part) && movedSince(x.part, x.pose)));
+    if (keep.length !== tab.entities.length) setEntities(tab, keep);
+  }
+  const gone = tab.measures.filter((m) => m.parts && stale(m.poses, [...m.parts]));
+  for (const m of gone) removeMeasure(tab, m);
+  if (tab.pending && stale(tab.pending.poses, tab.pending.parts)) { disposeMeasure(tab.pending); tab.pending = null; }
+  if (gone.length && active === tab) toast(`움직인 부품의 측정 ${gone.length}개를 지웠습니다.`);
+}
 /** rigid placement of a part: link-frame copy -> world (positions, normals, CAD edges), then bounds and BVH */
 function placePart(p, M) {
   const g = p.mesh.geometry, e = M.elements;
@@ -675,7 +767,9 @@ function placePart(p, M) {
     }
   };
   const pa = g.getAttribute('position');
+  localCorners(p); // (from the loaded copy, before anything moves)
   xf(p.local.pos, pa.array, 1); pa.needsUpdate = true;
+  (p.placeM ||= new THREE.Matrix4()).copy(M); // its pose now (picks and measurements compare with theirs)
   const na = g.getAttribute('normal');
   if (na && p.local.nrm) { xf(p.local.nrm, na.array, 0); na.needsUpdate = true; }
   xf(p.local.edges, p.edges, 1);
@@ -697,13 +791,18 @@ function poseRobot(tab, initial = false) {
   for (const l of R.links.values()) {
     if (l.placed && l.placed.equals(l.world)) continue;
     l.placed = l.world.clone();
-    for (const p of l.parts) { placePart(p, l.world); moved.push(p); }
+    for (const p of l.parts) { stampPoses(tab, p); placePart(p, l.world); moved.push(p); }
   }
   if (initial || !moved.length) return moved;
-  const ms = new Set(moved);
+  partsMoved(tab, moved);
+  if (R.axisJoint) showJointAxis(tab, R.axisJoint);
+  return moved;
+}
+/** after parts were placed again (joints, or moved by the user): bounds, CAD edges, sections, picks, panels */
+/** the parts' boxes changed (moved or added parts): model box, picked-face section range, section */
+function modelBoxChanged(tab) {
   tab.box.makeEmpty();
   for (const p of tab.parts) tab.box.union(p.box);
-  updatePartEdges(tab, moved);
   // a picked-face section keeps its position; its slider range follows the model (also while it is off)
   const c = tab.section.c;
   if (c.normal) { const [lo, hi] = boxRangeAlong(tab, c.normal); c.min = Math.min(lo, c.pos); c.max = Math.max(hi, c.pos); }
@@ -711,12 +810,22 @@ function poseRobot(tab, initial = false) {
     applySection(tab, true);
     if (active === tab) syncSectionUI();
   }
-  // picked faces / edges / vertices of a moved part are stale
-  if (tab.entities && tab.entities.some((x) => ms.has(x.part))) setEntities(tab, tab.entities.filter((x) => !ms.has(x.part)));
+}
+function partsMoved(tab, moved) {
+  const ms = new Set(moved);
+  modelBoxChanged(tab);
+  updatePartEdges(tab, moved);
+  // picked faces / edges / vertices of a moved part are stale, and so are measurements on it
+  const g = placeReady && place.gesture && place.gesture.tab === tab ? place.gesture : null;
+  // each pick and measurement by the pose it was made on; during a gesture they wait for its end
+  const drop = new Set(moved);
+  if (g) for (const p of moved) if (g.start.has(p)) {
+    g.moved.add(p); drop.delete(p); // decided when the drag ends
+    if (p.T) { const e = p.T.elements; g.peak = Math.max(g.peak || 0, Math.abs(e[12]) + Math.abs(e[13]) + Math.abs(e[14])); }
+  }
+  dropStale(tab, drop);
   if (active === tab && [...tab.selection].some((p) => ms.has(p))) updateProps();
-  if (R.axisJoint) showJointAxis(tab, R.axisJoint);
   requestRender();
-  return moved;
 }
 function schedulePose(tab) {
   const R = tab.robot;
@@ -792,6 +901,7 @@ function toggleJointPanel(force) {
   if (R.panelOpen && COMPACT.matches) toggleSectionPanel(false); // phones: one sheet at the top
   if (!R.panelOpen) showJointAxis(active, null);
   syncJointUI();
+  syncPlaceUI();
 }
 function renderJointPanel() {
   const tab = active, R = tab && tab.robot;
@@ -911,8 +1021,15 @@ function applyPart(tab, p) {
 function refreshParts(tab, list = tab.parts) {
   for (const p of list) applyPart(tab, p);
   updateGhostState(tab);
-  if (tab.caps.length) applySection(tab);
+  if (tab.caps.length || (tab.section && tab.section.showPlanes && tab.clipPlanes.length)) applySection(tab);
+  // measurements on parts that are all hidden are hidden with them
+  for (const m of tab.measures || []) {
+    const v = !m.parts || !m.parts.size || [...m.parts].some((q) => q.visible && q.mesh.visible);
+    m.group.visible = v;
+    m.group.traverse((o) => { if (o.isCSS2DObject) o.visible = v; });
+  }
   tab.edgeDirty = true;
+  if (placeReady && tab === active) syncPlaceUI(); // visibility / opacity decide which parts can be placed
   requestRender();
 }
 
@@ -973,17 +1090,140 @@ function syncCameraAspect(tab) {
   tab.ortho.updateProjectionMatrix();
 }
 
+/** size of the model as it is now (parts can be moved far from where the tab's scale tab.diag was taken) */
+const reachOf = (tab) => Math.max(tab.diag, tab.box.isEmpty() ? 0 : tab.box.getSize(_vReach).length());
+const _vReach = new THREE.Vector3();
+const _vCam = new THREE.Vector3(), _vCam2 = new THREE.Vector3(), _vCam3 = new THREE.Vector3();
+/** draw something that ignores depth (origin marker, placement handles) with a clip range that cannot cut it */
+function renderUnclipped(scene, cam) {
+  renderer.render(scene, wideOf(cam));
+}
+/** orthographic: the picture does not depend on the camera's distance, but picking does (rays start at the camera)
+ *  and so does depth precision (the clip range). The camera is placed on its view line just in front of everything
+ *  that is drawn with depth or picked - parts, section-plane handles, overlays - and the clip range
+ *  spans exactly that. Returns [near, far]. */
+function fitOrthoDepth(tab, cam) {
+  const dir = cam.getWorldDirection(_vCam);
+  // content (drawn with depth) sets the clip range. The placement handles are drawn unclipped and their rays come
+  // from their own camera (tcCamera): they do not move this one (a handle far away would cost the content precision)
+  let cmin = Infinity, cmax = -Infinity;
+  let mag = 0; // size of the content's coordinates
+  const depth = (v) => _vCam2.copy(v).sub(cam.position).dot(dir);
+  const content = (t0, t1) => { if (t0 < cmin) cmin = t0; if (t1 > cmax) cmax = t1; };
+  const points = (pts) => {
+    const cx = cam.position.x, cy = cam.position.y, cz = cam.position.z;
+    for (let i = 0; i < pts.length; i += 3) {
+      const x = pts[i], y = pts[i + 1], z = pts[i + 2], t = (x - cx) * dir.x + (y - cy) * dir.y + (z - cz) * dir.z;
+      if (t < cmin) cmin = t; if (t > cmax) cmax = t;
+      const a = Math.abs(x) + Math.abs(y) + Math.abs(z); if (a > mag) mag = a;
+    }
+  };
+  const boxAlong = (b, m) => { // world extent along the view of box b (transformed by matrix m)
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < 8; i++) {
+      _vCam3.set(i & 1 ? b.max.x : b.min.x, i & 2 ? b.max.y : b.min.y, i & 4 ? b.max.z : b.min.z);
+      if (m) _vCam3.applyMatrix4(m);
+      const t = depth(_vCam3); if (t < lo) lo = t; if (t > hi) hi = t;
+    }
+    content(lo, hi);
+  };
+  for (const p of tab.parts) {
+    if (!p.visible || !p.mesh.visible || p.box.isEmpty()) continue; // hidden parts are neither drawn nor picked
+    points(keptMeshPoints(tab, p.mesh.geometry, null, p)); // what the sections leave of its triangles
+  }
+  // what the overlay draws: measurements and their labels, picked-entity highlights, joint axes, section planes
+  tab.overlay.updateMatrixWorld(); // transforms changed since the last frame (a joint arrow just placed)
+  tab.overlay.traverseVisible((o) => {
+    // labels and lines / points drawn without depth test are drawn unclipped (renderOverlay): no depth needed
+    if (o.isCSS2DObject || noDepth(o)) return;
+    const g = o.geometry, pa = g && g.getAttribute('position');
+    if (!pa) return;
+    if (!g.boundingBox) g.computeBoundingBox();
+    if (g.boundingBox.isEmpty() || !Number.isFinite(g.boundingBox.min.x)) return;
+    const wb = _ovBox.copy(g.boundingBox).applyMatrix4(o.matrixWorld);
+    const clips = o.material && o.material.clippingPlanes && o.material.clippingPlanes.length && tab.clipPlanes.length;
+    if (clips) { // clipped by the section: only what it leaves of it (a face of a cut part)
+      if (o.isMesh) points(keptMeshPoints(tab, g, o.matrixWorld));
+      else if (o.isLine || o.isPoints) points(keptLinePoints(tab, o));
+      else for (const v of keptPoints(tab, wb)) points([v.x, v.y, v.z]);
+      return;
+    }
+    if (pa.count <= 512) { // lines, points, small meshes: their own vertices (the box of a diagonal line is far bigger)
+      let lo = Infinity, hi = -Infinity;
+      for (let i = 0; i < pa.count; i++) {
+        const t = depth(_vCam3.fromBufferAttribute(pa, i).applyMatrix4(o.matrixWorld));
+        if (t < lo) lo = t; if (t > hi) hi = t;
+        const a = Math.abs(_vCam3.x) + Math.abs(_vCam3.y) + Math.abs(_vCam3.z); if (a > mag) mag = a;
+      }
+      if (lo <= hi) content(lo, hi);
+      return;
+    }
+    boxAlong(wb, null);
+    const a = Math.max(Math.abs(wb.min.x), Math.abs(wb.max.x)) + Math.max(Math.abs(wb.min.y), Math.abs(wb.max.y)) + Math.max(Math.abs(wb.min.z), Math.abs(wb.max.z));
+    if (a > mag) mag = a;
+  });
+  if (!(cmin < Infinity)) return [cam.near, cam.far]; // nothing drawn
+  // the GPU computes depths in float32 from numbers this large (camera and vertex coordinates): a margin for its rounding
+  const margin = Math.max((cmax - cmin) * 0.05, 1e-3, mag * 6e-7);
+  const front = cmin - margin; // the camera goes here: everything is in front of it
+  cam.position.addScaledVector(dir, front);
+  cam.updateMatrixWorld();
+  return [cmin - front - margin * 0.5, cmax - front + margin]; // the clip range brackets the content only
+}
+/** box b lies entirely on the discarded side of clip plane pl */
+function boxOutside(b, pl) {
+  const n = pl.normal, c = b.getCenter(_vCam3), h = b.getSize(_vCam2).multiplyScalar(0.5);
+  return pl.distanceToPoint(c) + Math.abs(n.x) * h.x + Math.abs(n.y) * h.y + Math.abs(n.z) * h.z < 0;
+}
+const _ovBox = new THREE.Box3(), _ovBox2 = new THREE.Box3();
+const noDepth = (o) => !!o.material && !Array.isArray(o.material) && o.material.depthTest === false;
+const _wideCam = new THREE.OrthographicCamera();
+/** a copy of an orthographic camera whose clip range cannot cut anything (for things drawn without depth test) */
+function wideOf(cam) {
+  if (!cam.isOrthographicCamera) return cam;
+  _wideCam.copy(cam, false);
+  _wideCam.near = cam.near - 1e13; _wideCam.far = cam.far + 1e13;
+  _wideCam.updateProjectionMatrix();
+  return _wideCam;
+}
+/** the overlay: what is drawn with depth inside the fitted clip range, what is drawn without depth test unclipped */
+function renderOverlay(tab, cam) {
+  const nd = [];
+  tab.overlay.traverseVisible((o) => { if (noDepth(o)) nd.push(o); });
+  for (const o of nd) o.layers.set(1);
+  renderer.render(tab.overlay, cam);
+  if (nd.length) {
+    const w = wideOf(cam), mask = w.layers.mask;
+    w.layers.set(1);
+    renderer.render(tab.overlay, w);
+    w.layers.mask = mask;
+  }
+  for (const o of nd) o.layers.set(0);
+}
+/** the camera a view is drawn and picked with. Perspective: the view's own. Orthographic: a copy of it moved along
+ *  its view line to just in front of what is drawn, with a clip range around exactly that - the picture is the
+ *  same (orthographic), depth precision and rays fit the content. The view's camera (orbit, target) is untouched. */
+function viewCam(tab) {
+  const cam = tab.camera;
+  if (!cam.isOrthographicCamera) return cam;
+  const rc = tab.viewCam || (tab.viewCam = new THREE.OrthographicCamera());
+  rc.copy(cam, false);
+  [rc.near, rc.far] = fitOrthoDepth(tab, rc);
+  rc.updateProjectionMatrix();
+  return rc;
+}
 function updateClipRange(tab) {
   const cam = tab.camera;
   const d = cam.position.distanceTo(tab.target);
   const toCenter = cam.position.distanceTo(tab.box.getCenter(_v1));
+  const reach = reachOf(tab);
   if (cam.isPerspectiveCamera) {
-    cam.near = Math.max(d * 0.01, tab.diag * 1e-6, (toCenter - tab.diag) * 0.9, 1e-4);
+    cam.near = Math.max(d * 0.01, tab.diag * 1e-6, (toCenter - reach) * 0.9, 1e-4);
     cam.near = Math.min(cam.near, Math.max(d * 0.5, 1e-4));
-    cam.far = toCenter + tab.diag * 1.5 + d;
+    cam.far = toCenter + reach * 1.5 + d;
   } else {
-    cam.near = -(toCenter + tab.diag * 2);
-    cam.far = toCenter + tab.diag * 2;
+    cam.near = -(toCenter + reach * 2);
+    cam.far = toCenter + reach * 2;
   }
   cam.updateProjectionMatrix();
 }
@@ -1005,7 +1245,7 @@ function fitParams(tab, box, dir) {
     return { target: sphere.center, pos: sphere.center.clone().addScaledVector(dir, dist), zoom: cam.zoom };
   }
   const half = Math.min(cam.top, cam.right);
-  return { target: sphere.center, pos: sphere.center.clone().addScaledVector(dir, tab.diag * 2), zoom: half / (r * 1.08) };
+  return { target: sphere.center, pos: sphere.center.clone().addScaledVector(dir, reachOf(tab) * 2), zoom: half / (r * 1.08) };
 }
 
 /** toUp: camera up at the end (named views bring Z back up after free rotation); null keeps it */
@@ -1059,8 +1299,8 @@ function setView(tab, name, animate = true) {
     ? cam.position.clone().sub(tab.target).normalize()
     : new THREE.Vector3(...VIEWS[name]).normalize();
   const sel = name === 'fit' && tab.selection.size ? [...tab.selection] : tab.parts;
-  const f = fitParams(tab, visibleBox(tab, sel), dir);
   syncCameraAspect(tab);
+  const f = fitParams(tab, visibleBox(tab, sel), dir);
   animateCamera(tab, f.pos, f.target, f.zoom, animate ? 300 : 0, name === 'fit' ? null : Z_UP);
 }
 const Z_UP = new THREE.Vector3(0, 0, 1);
@@ -1081,7 +1321,7 @@ function toggleProjection() {
   if (!tab.isOrtho) {
     const d = off.length();
     tab.ortho.zoom = tab.ortho.top / (d * tanHalf);
-    tab.ortho.position.copy(tab.target).addScaledVector(dir, tab.diag * 2);
+    tab.ortho.position.copy(tab.target).addScaledVector(dir, reachOf(tab) * 2);
     tab.camera = tab.ortho;
   } else {
     const halfH = tab.ortho.top / tab.ortho.zoom;
@@ -1103,10 +1343,164 @@ const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
 const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3();
 
-function setRayFromEvent(ev) {
+function boxCorners(b) {
+  const out = [];
+  for (let i = 0; i < 8; i++) out.push(new THREE.Vector3(i & 1 ? b.max.x : b.min.x, i & 2 ? b.max.y : b.min.y, i & 4 ? b.max.z : b.min.z));
+  return out;
+}
+const BOX_FACES = [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]];
+/** convex polygon (points) clipped by every plane (Sutherland–Hodgman); [] when nothing is left */
+function clipPoly(poly, planes) {
+  for (const pl of planes) {
+    const out = [];
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i], b = poly[(i + 1) % poly.length], da = pl.distanceToPoint(a), db = pl.distanceToPoint(b);
+      const ia = da >= -numEps(a), ib = db >= -numEps(b); // on the plane (rounding): kept, as drawn
+      if (ia) out.push(a);
+      if (ia !== ib) out.push(new THREE.Vector3().lerpVectors(a, b, Math.min(Math.max(da / (da - db), 0), 1)));
+    }
+    poly = out;
+    if (!poly.length) break;
+  }
+  return poly;
+}
+/** the corners of what the active sections leave of (world) box b: its faces clipped by every plane, and where three
+ *  planes meet inside it. Empty: nothing is left. */
+function keptPoints(tab, b) {
+  const planes = tab.clipPlanes, k = boxCorners(b);
+  if (!planes.length) return k;
+  const pts = [];
+  for (const f of BOX_FACES) pts.push(...clipPoly(f.map((i) => k[i]), planes));
+  for (const v of triplePoints(planes)) {
+    const e = numEps(v);
+    if (v.x >= b.min.x - e && v.x <= b.max.x + e && v.y >= b.min.y - e && v.y <= b.max.y + e && v.z >= b.min.z - e && v.z <= b.max.z + e) pts.push(v);
+  }
+  return pts;
+}
+/** points where three of the planes meet that all the planes keep */
+function triplePoints(planes) {
+  const out = [];
+  for (let i = 0; i < planes.length; i++) for (let j = i + 1; j < planes.length; j++) for (let m = j + 1; m < planes.length; m++) {
+    const v = planesMeet(planes[i], planes[j], planes[m]);
+    if (v && planes.every((pl) => pl.distanceToPoint(v) >= -numEps(v))) out.push(v);
+  }
+  return out;
+}
+function planesMeet(a, b, c) {
+  const n1 = a.normal, n2 = b.normal, n3 = c.normal;
+  const d = n1.dot(_v1.crossVectors(n2, n3));
+  if (Math.abs(d) < 1e-12) return null;
+  return new THREE.Vector3().crossVectors(n2, n3).multiplyScalar(-a.constant)
+    .add(_v2.crossVectors(n3, n1).multiplyScalar(-b.constant)).add(_v3.crossVectors(n1, n2).multiplyScalar(-c.constant)).divideScalar(d);
+}
+const _kc = Array.from({ length: 8 }, () => new THREE.Vector3());
+const _kt = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+/** what the active sections leave of a mesh (geometry g, world matrix m or null), as points (x, y, z, x, y, z, ...)
+ *  whose extent in any direction covers the kept triangles: BVH nodes the planes keep whole give their box corners,
+ *  triangles a plane crosses are clipped. part: a closed part with section caps on also adds where three planes meet
+ *  inside it. Cached per planes, matrix and vertex version. */
+function keptMeshPoints(tab, g, m, part = null) {
+  const pa = g.getAttribute('position'), planes = tab.clipPlanes;
+  if (!pa) return [];
+  if (!planes.length) {
+    if (!g.boundingBox) g.computeBoundingBox();
+    const out = [];
+    for (const v of boxCorners(g.boundingBox)) { if (m) v.applyMatrix4(m); out.push(v.x, v.y, v.z); }
+    return out;
+  }
+  const caps = !!(part && tab.section && tab.section.caps && planes.length >= 3);
+  const key = planes.map((pl) => `${pl.normal.x},${pl.normal.y},${pl.normal.z},${pl.constant}`).join(';') + `|${pa.version}|${caps}|` + (m ? m.elements.join(',') : '');
+  const c = g.userData.kept;
+  if (c && c.key === key) return c.pts;
+  const pts = [];
+  const push = (v) => pts.push(v.x, v.y, v.z);
+  const tri = (a, b, d) => {
+    _kt[0].copy(a); _kt[1].copy(b); _kt[2].copy(d);
+    if (m) for (const v of _kt) v.applyMatrix4(m);
+    for (const v of clipPoly(_kt, planes)) push(v);
+  };
+  const ix = g.getIndex(), nTri = (ix ? ix.count : pa.count) / 3;
+  if (!g.boundsTree && nTri > 4096 && part) ensureBvh(part);
+  else if (!g.boundsTree && nTri > 4096) g.computeBoundsTree();
+  if (g.boundsTree) {
+    g.boundsTree.shapecast({
+      intersectsBounds: (box) => {
+        for (let i = 0; i < 8; i++) {
+          _kc[i].set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z);
+          if (m) _kc[i].applyMatrix4(m);
+        }
+        let whole = true;
+        for (const pl of planes) {
+          let n = 0;
+          for (const v of _kc) if (pl.distanceToPoint(v) >= -numEps(v)) n++;
+          if (n === 0) return NOT_INTERSECTED; // all of it is cut away
+          if (n < 8) whole = false;
+        }
+        if (whole) { for (const v of _kc) push(v); return NOT_INTERSECTED; } // kept whole: its box
+        return INTERSECTED;
+      },
+      intersectsTriangle: (t) => { tri(t.a, t.b, t.c); return false; },
+    });
+  } else {
+    const A = new THREE.Vector3(), B = new THREE.Vector3(), C = new THREE.Vector3();
+    for (let i = 0; i < nTri; i++) {
+      const i0 = ix ? ix.getX(i * 3) : i * 3, i1 = ix ? ix.getX(i * 3 + 1) : i * 3 + 1, i2 = ix ? ix.getX(i * 3 + 2) : i * 3 + 2;
+      tri(A.fromBufferAttribute(pa, i0), B.fromBufferAttribute(pa, i1), C.fromBufferAttribute(pa, i2));
+    }
+  }
+  if (caps) for (const v of triplePoints(planes)) if (pointInPart(part, v, numEps(v))) push(v); // a corner of the caps
+  g.userData.kept = { key, pts };
+  return pts;
+}
+/** what the active sections leave of the segments (or points) of a line object, as points */
+function keptLinePoints(tab, o) {
+  const pa = o.geometry.getAttribute('position'), planes = tab.clipPlanes, out = [];
+  const n = pa.count, m = o.matrixWorld, A = new THREE.Vector3(), B = new THREE.Vector3();
+  const seg = (i, j) => {
+    A.fromBufferAttribute(pa, i).applyMatrix4(m); B.fromBufferAttribute(pa, j).applyMatrix4(m);
+    let t0 = 0, t1 = 1;
+    for (const pl of planes) {
+      const da = pl.distanceToPoint(A), db = pl.distanceToPoint(B);
+      if (da < 0 && db < 0) return;
+      if (da < 0) t0 = Math.max(t0, da / (da - db));
+      else if (db < 0) t1 = Math.min(t1, da / (da - db));
+    }
+    if (t0 > t1) return;
+    for (const t of [t0, t1]) { const v = _v3.lerpVectors(A, B, t); out.push(v.x, v.y, v.z); }
+  };
+  if (o.isLineSegments) for (let i = 0; i + 1 < n; i += 2) seg(i, i + 1);
+  else if (o.isLine) for (let i = 0; i + 1 < n; i++) seg(i, i + 1);
+  else for (let i = 0; i < n; i++) seg(i, i);
+  return out;
+}
+/** rounding tolerance of computations with coordinates around point v (double precision, generous) */
+const numEps = (v) => (Math.abs(v.x) + Math.abs(v.y) + Math.abs(v.z)) * 1e-12 + 1e-9;
+/** ... and with a ray hit's triangle (its corners can be far larger numbers than the hit point) */
+function hitEps(h) { return hitSpan(h, null) * 1e-12 + 1e-9; }
+/** spacing of float32 numbers at x, in x's own binade (the smaller one, below, at an exact power of two) */
+const f32ulp = (x) => {
+  const a = Math.abs(x);
+  if (!a) return 0;
+  const e = Math.floor(Math.log2(a)), u = 2 ** (e - 23);
+  return a === 2 ** e ? u / 2 : u;
+};
+/** largest |x| + |y| + |z| of a hit point and its triangle's corners (weighted by |n| per axis: only along n) */
+function hitSpan(h, n) {
+  const w = n ? [Math.abs(n.x), Math.abs(n.y), Math.abs(n.z)] : [1, 1, 1];
+  const f = (x, y, z) => Math.abs(x) * w[0] + Math.abs(y) * w[1] + Math.abs(z) * w[2];
+  let m = f(h.point.x, h.point.y, h.point.z);
+  const g = h.object && h.object.geometry ? h.object.geometry : h.part && h.part.mesh ? h.part.mesh.geometry : null;
+  const pa = g && g.getAttribute('position');
+  let k = null;
+  if (h.face) k = [h.face.a, h.face.b, h.face.c];
+  else if (pa && Number.isInteger(h.tri) && h.tri >= 0) { const ix = g.getIndex(), t = h.tri * 3; k = [0, 1, 2].map((j) => (ix ? ix.getX(t + j) : t + j)); }
+  if (k && pa) for (const i of k) if (i < pa.count) m = Math.max(m, f(pa.getX(i), pa.getY(i), pa.getZ(i)));
+  return m;
+}
+function setRayFromEvent(ev, cam = null) {
   const r = canvas.getBoundingClientRect();
   ndc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
-  raycaster.setFromCamera(ndc, active.camera);
+  raycaster.setFromCamera(ndc, cam || viewCam(active));
 }
 
 function pick(ev) {
@@ -1124,12 +1518,12 @@ function pick(ev) {
   }
   raycaster.firstHitOnly = tab.clipPlanes.length === 0;
   const hits = raycaster.intersectObjects(cands, false);
-  const eps = tab.diag * 1e-7;
-  const clipped = (pt, except) => tab.clipPlanes.some((pl) => pl !== except && pl.distanceToPoint(pt) < -eps);
+  // clip tolerance: the rounding of the numbers at hand (hit point, its triangle's corners), not any model size
+  const clipped = (pt, except, e = numEps(pt)) => tab.clipPlanes.some((pl) => pl !== except && pl.distanceToPoint(pt) < -e);
   // nearest real (unclipped) surface
   let surf = null;
   for (const h of hits) {
-    if (clipped(h.point)) continue;
+    if (clipped(h.point, null, hitEps(h))) continue;
     const normal = h.face ? h.face.normal.clone() : new THREE.Vector3(0, 0, 1);
     if (normal.dot(ray.direction) > 0) normal.negate();
     surf = { point: h.point.clone(), normal, part: h.object.userData.part, tri: h.faceIndex, distance: h.distance };
@@ -1147,7 +1541,7 @@ function pick(ev) {
       // is this point of the cut plane inside a (cap-visible) solid?
       let owner = null;
       for (const p of tab.parts) {
-        if (capVisiblePart(tab, p) && pointInPart(p, pt, eps)) { owner = p; break; }
+        if (capVisiblePart(tab, p) && pointInPart(p, pt, numEps(pt))) { owner = p; break; }
       }
       if (!owner) continue;
       const n = pl.normal.clone();
@@ -1204,7 +1598,10 @@ function snapHit(hit, ev, force = false) {
   const wpp = worldPerPixel(tab, hit.point);
   const tolEdge = wpp * (force ? 5 : 8), tolVert = wpp * (force ? 7 : 11); // picking a face must stay easy next to its edges
   const e = hit.part.edges;
-  const ray = raycaster.ray;
+  // the same line, starting just before this part: distances stay small wherever the camera is, and corners of the
+  // part nearer to the viewer than the hit face are in front of the start
+  const ray = _snapRay.copy(raycaster.ray);
+  ray.origin.copy(hit.point).addScaledVector(ray.direction, -tolVert * 8); // only points within 3 tolerances count
   const a = _v1, b = _v2, onSeg = new THREE.Vector3(), onRay = new THREE.Vector3();
   let best = null, bestD = Infinity, bestV = null, bestVD = Infinity, bestSeg = -1;
   const reach2 = (tolVert * 3) ** 2;
@@ -1214,7 +1611,15 @@ function snapHit(hit, ev, force = false) {
     // quick reject: segment far from hit point
     const d2 = distSqPointSeg(hp, a, b);
     if (d2 > reach2) continue;
-    const dr = Math.sqrt(ray.distanceSqToSegment(a, b, onRay, onSeg));
+    // a long edge: only its piece near the pointer (distances of far endpoints would swamp a sub-pixel offset)
+    const ab = _sb.copy(b).sub(a), len = ab.length(), R = Math.sqrt(reach2) * 2;
+    let sa = a, sb = b;
+    if (len > R * 4) {
+      const tc = Math.max(0, Math.min(1, _sa.copy(hp).sub(a).dot(ab) / (len * len)));
+      const t0 = Math.max(0, tc - R / len), t1 = Math.min(1, tc + R / len);
+      sa = _sa.copy(a).addScaledVector(ab, t0); sb = _sb2.copy(a).addScaledVector(ab, t1);
+    }
+    const dr = Math.sqrt(ray.distanceSqToSegment(sa, sb, onRay, onSeg));
     if (dr < tolEdge && dr < bestD && kept(onSeg)) { bestD = dr; best = onSeg.clone(); bestSeg = i / 6; }
     for (const v of [a, b]) {
       const dv = ray.distanceSqToPoint(v);
@@ -1225,6 +1630,7 @@ function snapHit(hit, ev, force = false) {
   else if (best) { hit.point.copy(best); hit.snap = 'edge'; hit.seg = bestSeg; }
   return hit;
 }
+const _snapRay = new THREE.Ray(), _sa = new THREE.Vector3(), _sb = new THREE.Vector3(), _sb2 = new THREE.Vector3();
 function distSqPointSeg(p, a, b) {
   const abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
   const apx = p.x - a.x, apy = p.y - a.y, apz = p.z - a.z;
@@ -1450,13 +1856,19 @@ const HINTS = {
 
 function setMode(m) {
   cancelPending();
+  if (placeReady && down) { down = null; clearTimeout(longPressTimer); } // a press held across a tool change is no click
   mode = m;
   document.querySelectorAll('#toolbar [data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === m));
-  const measuring = m !== 'select';
+  const measuring = m !== 'select' && m !== 'move';
   viewportEl.classList.toggle('mode-measure', measuring);
   $('measurePanel').classList.toggle('hidden', !(measuring && m !== 'pickplane') && !(active && active.measures.length));
   $('measureHint').textContent = HINTS[m] || (active && active.measures.length ? '측정 도구를 선택하세요.' : '');
   if (!measuring) { snapObj.visible = false; }
+  if (m === 'move' && COMPACT.matches) { // phones: one sheet at the top
+    toggleSectionPanel(false);
+    if (active?.robot?.panelOpen) toggleJointPanel(false);
+  }
+  syncPlaceUI();
   requestRender();
 }
 
@@ -1475,10 +1887,11 @@ function addPendingPoint(hit) {
   if (!tab.pending) {
     const group = new THREE.Group();
     tab.measureGroup.add(group);
-    tab.pending = { type: mode, pts: [], normals: [], group, rubber: null, label: null };
+    tab.pending = { type: mode, pts: [], normals: [], parts: [], group, rubber: null, label: null };
   }
   const pd = tab.pending;
   pd.pts.push(hit.point.clone());
+  if (hit.part) pd.parts.push(hit.part);
   pd.normals.push(hit.snap === 'face' || hit.snap === 'edge' || hit.snap === 'vertex' ? hit.normal.clone() : null);
   rebuildPending(null);
   const need = mode === 'distance' ? 2 : 3;
@@ -1532,15 +1945,15 @@ function finishPending() {
         if (Math.abs(perp - d.length()) > 1e-6) label += ` (⊥ ${fmt(perp)})`;
       }
     }
-    addMeasure(tab, 'distance', lines, label, a.clone().add(b).multiplyScalar(0.5), [mkLine([a, b]), mkPoints([a, b])]);
+    addMeasure(tab, 'distance', lines, label, a.clone().add(b).multiplyScalar(0.5), [mkLine([a, b]), mkPoints([a, b])], pd.parts);
   } else if (pd.type === 'angle') {
     const ang = angleAt(a, b, c);
     const lines = [`<b>각도 ${fmt(ang, 3)}°</b>`, `보각 ${fmt(180 - ang, 3)}°`];
-    addMeasure(tab, 'angle', lines, `${fmt(ang, 2)}°`, b, [mkLine([a, b, c]), mkPoints([a, b, c]), arcObj(a, b, c)]);
+    addMeasure(tab, 'angle', lines, `${fmt(ang, 2)}°`, b, [mkLine([a, b, c]), mkPoints([a, b, c]), arcObj(a, b, c)], pd.parts);
   } else if (pd.type === 'radius') {
     const circ = circleFrom3(a, b, c);
     if (!circ) { toast('세 점이 일직선상에 있습니다.', true); return; }
-    addCircleMeasure(tab, circ, a, '3점');
+    addCircleMeasure(tab, circ, a, '3점', [], [], pd.parts);
   }
 }
 
@@ -1555,7 +1968,7 @@ function arcObj(a, v, b) {
   return mkLine(pts);
 }
 
-function addCircleMeasure(tab, circ, onPt, how, extraLines = [], extraObjs = []) {
+function addCircleMeasure(tab, circ, onPt, how, extraLines = [], extraObjs = [], parts = []) {
   const { center, radius, normal } = circ;
   const pts = [];
   const u = onPt.clone().sub(center).normalize();
@@ -1567,7 +1980,7 @@ function addCircleMeasure(tab, circ, onPt, how, extraLines = [], extraObjs = [])
   rim.addScaledVector(normal, -rim.dot(normal));
   const onCircle = rim.lengthSq() > 1e-18 ? center.clone().addScaledVector(rim.normalize(), radius) : onPt;
   addMeasure(tab, 'radius', lines, `Ø${fmt(radius * 2)} R${fmt(radius)}`, center,
-    [mkLine(pts, true), mkLine([center, onCircle]), mkPoints([center, onCircle]), ...extraObjs]);
+    [mkLine(pts, true), mkLine([center, onCircle]), mkPoints([center, onCircle]), ...extraObjs], parts);
 }
 
 function faceMeasure(tab, hit) {
@@ -1606,17 +2019,18 @@ function faceMeasure(tab, hit) {
     lines.push(`평면 · 법선 (${fmt(n0.x, 4)}, ${fmt(n0.y, 4)}, ${fmt(n0.z, 4)})`);
   } else lines.push('곡면');
   lines.push(`중심 (${fmt(cen.x)}, ${fmt(cen.y)}, ${fmt(cen.z)})`);
-  addMeasure(tab, 'face', lines, `${fmt(area, 2)} mm²`, hit.point, [hm]);
+  addMeasure(tab, 'face', lines, `${fmt(area, 2)} mm²`, hit.point, [hm], [part]);
 }
 
-function addMeasure(tab, type, lines, labelText, labelPos, objs) {
+/** parts: the parts it was measured on (moving one of them removes it) */
+function addMeasure(tab, type, lines, labelText, labelPos, objs, parts = []) {
   const group = new THREE.Group();
   for (const o of objs) group.add(o);
   const lbl = mkLabel(labelText);
   lbl.position.copy(labelPos);
   group.add(lbl);
   tab.measureGroup.add(group);
-  const m = { type, lines, group, label: lbl };
+  const m = { type, lines, group, label: lbl, parts: new Set(parts.filter(Boolean)) };
   tab.measures.push(m);
   renderMeasureList();
   requestRender();
@@ -1654,7 +2068,7 @@ function renderMeasureList() {
     el.appendChild(d);
   });
   el.scrollTop = el.scrollHeight;
-  $('measurePanel').classList.toggle('hidden', !(mode !== 'select' && mode !== 'pickplane') && !list.length);
+  $('measurePanel').classList.toggle('hidden', !(mode !== 'select' && mode !== 'pickplane' && mode !== 'move') && !list.length);
   if (mode === 'select') $('measureHint').textContent = list.length ? '측정 도구를 선택하세요.' : '';
 }
 function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
@@ -1754,7 +2168,7 @@ function facePlain(d) {
 function disposeFaceCache(part) {
   if (!part.faceCache) return;
   for (const d of part.faceCache.values()) {
-    if (d.geo) { d.geo.disposeBoundsTree?.(); d.geo.dispose(); }
+    if (d.geo) { d.geo.disposeBoundsTree?.(); d.geo.dispose(); d.geo.userData.orphan = true; } // a pick still shown: its overlay disposes it
     if (d.plain) d.plain.dispose();
   }
   part.faceCache = null;
@@ -2004,7 +2418,7 @@ function clearGroup(g) {
     g.remove(o);
     o.traverse((x) => {
       if (x.isCSS2DObject) x.element.remove();
-      if (x.geometry && !x.userData.sharedGeometry) x.geometry.dispose();
+      if (x.geometry && (!x.userData.sharedGeometry || x.geometry.userData.orphan)) x.geometry.dispose();
       if (x.material && !ENT_SHARED_MATS.has(x.material)) x.material.dispose();
     });
   }
@@ -2082,7 +2496,8 @@ $('btnEntPin').onclick = () => {
   const tab = active;
   if (!tab || !tab.entPair) return;
   const { a, b, d } = tab.entPair.closest;
-  addMeasure(tab, 'distance', tab.entPair.lines, `${fmt(d)} mm`, a.clone().add(b).multiplyScalar(0.5), [mkLine([a, b]), mkPoints([a, b])]);
+  addMeasure(tab, 'distance', tab.entPair.lines, `${fmt(d)} mm`, a.clone().add(b).multiplyScalar(0.5), [mkLine([a, b]), mkPoints([a, b])],
+    tab.entities.map((x) => x.part));
   $('measurePanel').classList.remove('hidden');
 };
 $('btnEntClear').onclick = () => { if (active) setEntities(active, []); };
@@ -2373,13 +2788,18 @@ function initSection(tab) {
 const AXIS = { x: new THREE.Vector3(1, 0, 0), y: new THREE.Vector3(0, 1, 0), z: new THREE.Vector3(0, 0, 1) };
 function axisRange(tab, ax) {
   if (ax === 'c') return [tab.section.c.min, tab.section.c.max];
-  const pad = tab.diag * 0.005;
-  return [tab.box.min[ax] - pad, tab.box.max[ax] + pad];
+  const pad = tab.diag * 0.005, pos = tab.section[ax].pos;
+  return [Math.min(tab.box.min[ax] - pad, pos), Math.max(tab.box.max[ax] + pad, pos)];
 }
 
 // remove the half that faces the camera so the cut face is visible
 function autoFlip(tab, ax) {
-  return tab.camera.position[ax] < tab.box.getCenter(new THREE.Vector3())[ax];
+  const cam = tab.camera;
+  if (cam.isOrthographicCamera) { // looking toward +ax: the viewer is on the - side
+    const d = cam.getWorldDirection(new THREE.Vector3())[ax];
+    if (Math.abs(d) > 1e-9) return d > 0;
+  }
+  return cam.position[ax] < tab.box.getCenter(new THREE.Vector3())[ax];
 }
 
 /** section lines of the parts on a plane; per part cached for its current placement (robot joints moving one link
@@ -2496,8 +2916,12 @@ function applySection(tab, keepEdges = false) {
   tab.clipPlanes.length = 0;
   disposeSectionObjs(tab);
   tab.sectionHandles = [];
-  const center = tab.box.getCenter(new THREE.Vector3());
-  const size = tab.diag * 0.42;
+  // the planes' squares frame what is shown (hidden parts far away must not pull them off screen)
+  const vis = new THREE.Box3();
+  for (const p of tab.parts) if (p.visible && p.mesh.visible) vis.union(p.box);
+  const vb = vis.isEmpty() ? tab.box : vis;
+  const center = vb.getCenter(new THREE.Vector3());
+  const size = Math.max(vb.getSize(new THREE.Vector3()).length(), tab.diag * 1e-3) * 0.42;
   for (const ax of ['x', 'y', 'z', 'c']) {
     const st = s[ax];
     if (!st.on) continue;
@@ -2586,6 +3010,7 @@ function toggleSectionPanel(force) {
   const show = force ?? p.classList.contains('hidden');
   p.classList.toggle('hidden', !show);
   syncSectionUI();
+  syncPlaceUI();
 }
 $('btnSection').onclick = () => {
   toggleSectionPanel();
@@ -2607,7 +3032,12 @@ function sectionHandleAt(e, hit) {
     const d = _v1.copy(pt).sub(h.origin);
     if (Math.abs(d.dot(h.u)) > h.half || Math.abs(d.dot(h.v)) > h.half) continue;
     const t = pt.distanceTo(ray.origin);
-    if (hit && hit.distance < t - tab.diag * 1e-4) continue; // a model surface is in front of the plane
+    // a model surface in front of the plane hides it; one on it (half a float32 step of its vertices along the plane
+    // normal, measured along the ray) does not
+    // (a face meant to lie on the plane is rounded around the plane's own coordinate; at the hit point: around its own.
+    // Not around its triangle's corners: a long triangle would let a plane well behind the face through)
+    const w = (v) => f32ulp(v.x) * Math.abs(h.n.x) + f32ulp(v.y) * Math.abs(h.n.y) + f32ulp(v.z) * Math.abs(h.n.z);
+    if (hit && hit.distance < t - (Math.max(w(pt), w(hit.point)) * 0.55 + t * 4e-16 + 1e-15) / Math.max(Math.abs(ray.direction.dot(h.n)), 0.05)) continue;
     if (!best || t < best.t) best = { ax: h.ax, n: h.n.clone(), point: pt, t };
   }
   return best;
@@ -2630,7 +3060,7 @@ function dragSectionTo(e) {
     // looking (almost) along the normal: vertical mouse motion moves the plane toward / away from the viewer
     s = (d.sy - e.clientY) * worldPerPixel(tab, d.point) * (view.dot(d.n) < 0 ? 1 : -1);
   }
-  const [lo, hi] = axisRange(tab, d.ax);
+  const [lo, hi] = d.range; // fixed at the press: includes where the plane started
   d.next = Math.min(hi, Math.max(lo, d.startPos + s));
   if (!d.raf) d.raf = requestAnimationFrame(() => {
     d.raf = 0;
@@ -2647,7 +3077,7 @@ viewportEl.addEventListener('pointerdown', (e) => {
   e.stopPropagation();
   e.preventDefault();
   canvas.setPointerCapture(e.pointerId);
-  planeDrag = { tab: active, ax: h.ax, n: h.n, point: h.point, sy: e.clientY, startPos: active.section[h.ax].pos, next: null, raf: 0, id: e.pointerId };
+  planeDrag = { tab: active, ax: h.ax, n: h.n, point: h.point, sy: e.clientY, startPos: active.section[h.ax].pos, range: axisRange(active, h.ax), next: null, raf: 0, id: e.pointerId };
   camAnim = null;
 }, { capture: true });
 function endPlaneDrag(e) {
@@ -2751,12 +3181,18 @@ function openContextMenu(x, y, onTarget = true, point = null) {
   ctxMenu.querySelector('[data-act="exportDxf"]').disabled = !face || !describeEntity(tab, face).normal;
   ctxMenu.classList.remove('hidden');
   const r = ctxMenu.getBoundingClientRect();
+  // below the pointer, else above it (a finger must not end its long press on an item), else as far up as it fits
+  const top = y + r.height + 4 <= window.innerHeight ? y : y - r.height >= 4 ? y - r.height : window.innerHeight - r.height - 4;
   ctxMenu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - r.width - 4))}px`;
-  ctxMenu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - r.height - 4))}px`;
+  ctxMenu.style.top = `${Math.max(4, top)}px`;
 }
 function closeContextMenu() { $('ctxMenu').classList.add('hidden'); }
+// the touch that opened the menu by a long press does not choose an item when it lifts: only a new press does
+let ctxPress = null;
+window.addEventListener('pointerdown', (e) => { if (e.pointerId !== ctxPress) ctxPress = null; }, true);
 ctxMenu.addEventListener('click', (e) => {
   const b = e.target.closest('button');
+  if (ctxPress !== null) return;
   if (!b || b.disabled) return;
   closeContextMenu();
   if (b.dataset.act === 'hide') hideSelected();
@@ -2765,6 +3201,8 @@ ctxMenu.addEventListener('click', (e) => {
   else if (b.dataset.act === 'pivot') { if (active && ctxPoint) setPivot(active, ctxPoint); }
   else if (b.dataset.act === 'normalView') { const f = actionFace(active); if (f) viewNormalTo(active, f); }
   else if (b.dataset.act === 'exportDxf') { const f = actionFace(active); if (f) openDxfDialog(active, f); }
+  else if (b.dataset.act === 'place') setMode('move');
+  else if (b.dataset.act === 'addPart') openDialog(active);
   requestRender();
 });
 ctxMenu.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -2891,6 +3329,7 @@ $('btnExpandAll').onclick = () => {
 };
 
 function updateProps() {
+  syncPlaceUI();
   const tab = active;
   const sel = tab ? [...tab.selection] : [];
   $('props').classList.toggle('hidden', !sel.length);
@@ -3004,6 +3443,7 @@ function toast(msg, err = false) {
 let down = null;
 let hoverQueued = null;
 const TOUCH_SLOP = 10, LONG_PRESS_MS = 550;
+const selKeyOf = (tab) => (tab ? [...tab.selection].map((p) => p.id).join(',') : '');
 const touchIds = new Set();
 let longPressTimer = null, lastPointerType = 'mouse';
 canvas.addEventListener('pointerdown', (e) => {
@@ -3012,14 +3452,15 @@ canvas.addEventListener('pointerdown', (e) => {
     touchIds.add(e.pointerId);
     if (touchIds.size > 1) { if (down) down.multi = true; clearTimeout(longPressTimer); return; }
   }
-  down = { id: e.pointerId, x: e.clientX, y: e.clientY, b: e.button, t: performance.now(), max: 0, touch: e.pointerType === 'touch' };
+  down = { id: e.pointerId, x: e.clientX, y: e.clientY, b: e.button, t: performance.now(), max: 0, touch: e.pointerType === 'touch', tab: active, sel: selKeyOf(active) };
   camAnim = null;
   clearTimeout(longPressTimer);
   if (down.touch) {
     const d = down;
     longPressTimer = setTimeout(() => {
-      if (down !== d || d.multi || d.max > TOUCH_SLOP || planeDrag) return;
+      if (down !== d || d.multi || d.max > TOUCH_SLOP || planeDrag || gizmoGrab || bodyDrag || active !== d.tab || selKeyOf(active) !== d.sel) return;
       d.long = true;
+      ctxPress = d.id;
       onRightClick({ clientX: d.x, clientY: d.y });
     }, LONG_PRESS_MS);
   }
@@ -3027,6 +3468,12 @@ canvas.addEventListener('pointerdown', (e) => {
 canvas.addEventListener('pointerup', (e) => {
   if (e.pointerType === 'touch') touchIds.delete(e.pointerId);
   if (endPlaneDrag(e)) return;
+  if (endBodyDrag(e)) return;
+  if (gizmoGrab) { // a handle was dragged (or clicked): the gizmo gives the view back when its drag ends
+    gizmoGrab = false; gizmoPointer = null; down = null; clearTimeout(longPressTimer);
+    if (!tc.dragging) controls.enabled = !!active && !active.loading;
+    return;
+  }
   if (!down || e.pointerId !== down.id) return;
   clearTimeout(longPressTimer);
   const d = down;
@@ -3034,17 +3481,28 @@ canvas.addEventListener('pointerup', (e) => {
   down = null;
   if (d.multi || d.long) return;
   if (moved > (d.touch ? TOUCH_SLOP : 4)) return;
+  // the tab or its selection changed while the button was held (Ctrl+Tab, an import, MCP): this is no click any more
+  if (active !== d.tab || selKeyOf(active) !== d.sel) return;
   if (d.b === 2) { onRightClick(e); return; }
   if (d.b !== 0) return;
   onClick(e);
 });
 canvas.addEventListener('pointercancel', (e) => {
   touchIds.delete(e.pointerId);
+  if (gizmoGrab && e.pointerId === gizmoPointer) {
+    gizmoGrab = false; gizmoPointer = null;
+    canvas.removeEventListener('pointermove', tc._onPointerMove);
+    try { canvas.releasePointerCapture(e.pointerId); } catch { /* already released */ }
+    if (tc.dragging) tc.pointerUp({ x: 0, y: 0, button: 0 }); // dragging-changed gives the view back
+    else controls.enabled = !!active && !active.loading;
+  }
   if (down && e.pointerId === down.id) { clearTimeout(longPressTimer); down = null; }
   endPlaneDrag(e);
+  endBodyDrag(e, true);
 });
 canvas.addEventListener('pointermove', (e) => {
   if (planeDrag) { if (e.pointerId === planeDrag.id) dragSectionTo(e); return; }
+  if (bodyDrag) { if (e.pointerId === bodyDrag.id) dragBodyTo(e); return; }
   if (down && e.pointerId === down.id) down.max = Math.max(down.max, Math.hypot(e.clientX - down.x, e.clientY - down.y));
   if (down && (e.buttons & 7)) { if (active?.hover) { const h = active.hover; active.hover = null; applyPart(active, h); } snapObj.visible = false; return; }
   hoverQueued = e;
@@ -3075,7 +3533,7 @@ function processHover() {
   const tab = active;
   if (!e || !tab || tab.loading || camAnim) return;
   let hit = pick(e);
-  if (mode === 'select') {
+  if (mode === 'select' || mode === 'move') {
     const p = hit ? hit.part : null;
     if (tab.hover !== p) {
       const old = tab.hover;
@@ -3085,8 +3543,13 @@ function processHover() {
       requestRender();
     }
     canvas.title = p ? p.name : '';
-    canvas.style.cursor = sectionHandleAt(e, hit) ? 'move' : '';
-    setEntityHover(tab, hit && tab.selection.has(hit.part) ? entityFromHit(tab, hit, e) : null);
+    if (mode === 'move') {
+      canvas.style.cursor = tc.axis !== null ? 'move' : p && movable(p) ? 'grab' : '';
+      setEntityHover(tab, null);
+    } else {
+      canvas.style.cursor = sectionHandleAt(e, hit) ? 'move' : '';
+      setEntityHover(tab, hit && tab.selection.has(hit.part) ? entityFromHit(tab, hit, e) : null);
+    }
   } else {
     setEntityHover(tab, null);
     if (mode === 'distance' || mode === 'angle' || mode === 'radius') hit = snapHit(hit, e);
@@ -3098,8 +3561,10 @@ function processHover() {
     if (tab.pending) rebuildPending(hit ? hit.point : null);
     requestRender();
   }
-  $('stCursor').textContent = hit ? `X ${fmt(hit.point.x, 2)}  Y ${fmt(hit.point.y, 2)}  Z ${fmt(hit.point.z, 2)}` : '';
+  writeCursor(hit);
 }
+const writeCursor = (hit) => { $('stCursor').textContent = hit ? `X ${fmt(hit.point.x, 2)}  Y ${fmt(hit.point.y, 2)}  Z ${fmt(hit.point.z, 2)}` : ''; };
+let cursorQueued = null; // a pointer event of a part or handle drag: the readout is picked again on the next frame
 
 /** right click on the model: the part under the cursor becomes the selection unless it already is part of it */
 let ctxPoint = null; // model point under the last right click / long press (menu: new rotation center)
@@ -3120,8 +3585,8 @@ function onClick(e) {
   const tab = active;
   if (!tab || tab.loading) return;
   let hit = pick(e);
-  if (mode === 'select') {
-    if (hit && !hit.cap && tab.selection.has(hit.part) && !(e.ctrlKey || e.metaKey)) {
+  if (mode === 'select' || mode === 'move') {
+    if (mode === 'select' && hit && !hit.cap && tab.selection.has(hit.part) && !(e.ctrlKey || e.metaKey)) {
       const ent = entityFromHit(tab, hit, e);
       if (ent) { clickEntity(tab, ent); setEntityHover(tab, null); return; }
     }
@@ -3140,18 +3605,624 @@ function onClick(e) {
   if (mode === 'radius' && !tab.pending && hit.snap === 'edge' || mode === 'radius' && !tab.pending && hit.snap === 'vertex') {
     const chain = edgeChain(tab, hit.part, hit.seg);
     const circ = fitCircleChain(chain.pts);
-    if (circ) { addCircleMeasure(tab, circ, hit.point, chain.closed ? '원' : '호'); return; }
+    if (circ) { addCircleMeasure(tab, circ, hit.point, chain.closed ? '원' : '호', [], [], [hit.part]); return; }
   }
   // a click on a cylindrical (or partial cylindrical) face measures that cylinder
   if (mode === 'radius' && !tab.pending && !hit.cap) {
     const cyl = fitCylinderFace(tab, hit);
     if (cyl) {
-      addCircleMeasure(tab, cyl, hit.point, '원통면', [`원통 길이 ${fmt(cyl.length)} mm`], [mkLine([cyl.p0, cyl.p1])]);
+      addCircleMeasure(tab, cyl, hit.point, '원통면', [`원통 길이 ${fmt(cyl.length)} mm`], [mkLine([cyl.p0, cyl.p1])], [hit.part]);
       return;
     }
   }
   addPendingPoint(hit);
 }
+
+// ---------------------------------------------------------------- adding parts from other files (부품 추가)
+/** read and parse a file into the open tab: its parts are added below the tab's root, selected, ready to be placed */
+async function importBuffer(tab, name, getBuffer, size, resolveFile = null, batch = null) {
+  if (!tab || tab.closed || tab.loading) return null;
+  if (isUrdf(name)) { toast(`${name}: URDF 로봇은 부품으로 추가할 수 없습니다. 새 탭으로 여세요.`, true); return null; }
+  const job = { cancelled: false, abortLoad: null }; // getBuffer may hang its download's abort on it
+  tab.imports++;
+  tab.importJobs.add(job);
+  renderTabs(); updateStatus();
+  try {
+    const r = await parseFile(name, getBuffer, size, resolveFile, tab, job);
+    if (!r || tab.closed) return null;
+    const warn = loadWarnings(name, r.result);
+    if (warn.length) toast(`${name}: ${warn.join(' / ')}`, true);
+    return addImported(tab, name, r.result, batch);
+  } catch (e) {
+    if (tab.closed || job.cancelled) return null;
+    console.error(e);
+    toast(`${name}: ${e.message}`, true);
+    return null;
+  } finally {
+    tab.imports--;
+    tab.importJobs.delete(job);
+    if (!tab.closed) { renderTabs(); if (active === tab) updateStatus(); }
+  }
+}
+/** parsed result -> parts of tab (at the coordinates of their file), selected, in the move mode */
+function addImported(tab, name, result, batch = null) {
+  if (result.robot) { toast(`${name}: URDF 로봇은 부품으로 추가할 수 없습니다. 새 탭으로 여세요.`, true); return null; }
+  const base = tab.parts.length;
+  const added = result.meshes.map((m, i) => makePart(tab, m, base + i));
+  if (!added.length) { toast(`${name}: 추가할 형상이 없습니다.`, true); return null; }
+  tab.parts.push(...added);
+  const label = name.replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '') || name;
+  const top = addTree(tab, { ...result.tree, name: label }, tab.rootNode, added);
+  tab.expanded.add(tab.rootNode.id);
+  tab.expanded.add(top.id);
+  modelBoxChanged(tab);
+  // the scale of the tab (tolerances, orthographic frustum) grows with it; the orthographic view keeps its zoom
+  const diag = tab.box.getSize(new THREE.Vector3()).length() || 1;
+  if (diag > tab.diag) { tab.ortho.zoom *= diag / tab.diag; tab.diag = diag; syncCameraAspect(tab); }
+  tab.model.updateMatrixWorld(true);
+  refreshParts(tab, added); // opacity (global and own), ghosting, caps, edges
+  scheduleBvhBuild(tab);
+  if (batch) batch.parts.push(...added);
+  const sel = batch ? batch.parts.filter((p) => tab.parts.includes(p)) : added;
+  if (active === tab) {
+    selectParts(sel);
+    if (mode !== 'move') setMode('move');
+    renderTree(); updateStatus();
+    revealPart(tab, added[0]);
+  } else { // in the background: it becomes that tab's selection
+    const was = [...tab.selection];
+    tab.selection = new Set(sel);
+    for (const p of new Set([...was, ...sel])) applyPart(tab, p);
+  }
+  toast(`${label}: 부품 ${added.length}개를 추가했습니다. 끌거나 핸들·값으로 배치하세요.`);
+  requestRender();
+  return added;
+}
+
+// ---------------------------------------------------------------- placing parts: move / rotate (drag, handles, values)
+// The geometry stays in world coordinates (picking, snapping, sections, faces and DXF read it directly): a moved part
+// keeps a copy of the geometry it was loaded with and is placed again from it (placePart) with its placement p.T, a
+// rigid motion in world coordinates. URDF link parts are placed by their joints and are not moved here.
+const movable = (p) => !p.link;
+const _I4 = new THREE.Matrix4(), _pm = new THREE.Matrix4(), _pv = new THREE.Vector3(), _ONE = new THREE.Vector3(1, 1, 1);
+const placeOf = (p) => p.T || _I4;
+function ensureLocal(p) {
+  if (p.local) return;
+  const g = p.mesh.geometry, n = g.getAttribute('normal');
+  p.local = { pos: g.getAttribute('position').array.slice(), nrm: n ? n.array.slice() : null, edges: p.edges.slice() };
+  p.baseBox = p.box.clone(); // where it was loaded (the rotation center of the placement values)
+}
+/** world motion D on top of the parts' placements */
+function moveParts(tab, list, D) {
+  const moved = [];
+  // every move is applied, however small (the panel then shows what the part has); whether picks and measurements
+  // stay is decided by its geometry (placePart), so only exactly nothing is skipped
+  if (D.equals(_I4)) return moved;
+  for (const p of list) {
+    if (!movable(p)) continue;
+    ensureLocal(p);
+    p.T = (p.T || new THREE.Matrix4()).premultiply(D);
+    stampPoses(tab, p);
+    placePart(p, p.T);
+    moved.push(p);
+  }
+  if (moved.length) partsMoved(tab, moved);
+  return moved;
+}
+/** the first movable part of list gets placement T; the others move with it (they keep their relative positions) */
+function setPlacement(tab, list, T) {
+  const ref = list.find(movable);
+  if (!ref) return [];
+  return moveParts(tab, list, T.clone().multiply(_pm.copy(placeOf(ref)).invert()));
+}
+/** back to where they were loaded */
+function resetPlacement(tab, list) {
+  const moved = [];
+  for (const p of list) {
+    if (!movable(p) || !p.T) continue;
+    if (p.T.equals(_I4)) { p.T = null; continue; } // already where it was loaded: nothing moves (measurements stay)
+    stampPoses(tab, p);
+    p.T = null;
+    placePart(p, _I4);
+    moved.push(p);
+  }
+  if (moved.length) partsMoved(tab, moved);
+  return moved;
+}
+/** placement T as the values of the panel: the rotation center c0 moved by x, y, z (mm), and the rotation about it
+ *  as roll (X), pitch (Y), yaw (Z) in degrees about the fixed axes, applied in that order (as in URDF) */
+function placementValues(T, c0) {
+  const t = c0.clone().applyMatrix4(T).sub(c0);
+  const e = new THREE.Euler().setFromRotationMatrix(T, 'ZYX');
+  const d = THREE.MathUtils.radToDeg;
+  return { x: t.x, y: t.y, z: t.z, roll: d(e.x), pitch: d(e.y), yaw: d(e.z) };
+}
+function placementMatrix(v, c0) {
+  const r = THREE.MathUtils.degToRad;
+  const Rm = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(r(v.roll), r(v.pitch), r(v.yaw), 'ZYX'));
+  // x' = R (x - c0) + c0 + t
+  return new THREE.Matrix4().makeTranslation(c0.x + v.x, c0.y + v.y, c0.z + v.z).multiply(Rm)
+    .multiply(new THREE.Matrix4().makeTranslation(-c0.x, -c0.y, -c0.z));
+}
+
+// handles: a TransformControls gizmo on a stand-in object at the rotation center; its motion moves the parts
+const gizmoScene = new THREE.Scene();
+const gizmoTarget = new THREE.Object3D();
+gizmoScene.add(gizmoTarget);
+const tc = new TransformControls(new THREE.PerspectiveCamera(), canvas);
+// TransformControls casts its own rays from its camera, and its free rotation turns by pointer motion / camera
+// distance. In orthographic views it gets the view's camera moved along the view direction to two view heights in
+// front of the handles: same direction, scale and projection; rays that meet the handles wherever the camera is; a
+// rotation speed set by the view, not by where other parts are.
+const gizmoCam = new THREE.OrthographicCamera();
+function tcCamera(tab) {
+  const cam = tab.camera;
+  if (!cam.isOrthographicCamera) return cam;
+  gizmoCam.copy(cam, false); // not its children (the headlight): a copy per call would pile them up
+  const dir = cam.getWorldDirection(new THREE.Vector3());
+  const viewH = (cam.top - cam.bottom) / cam.zoom;
+  const s = gizmoTarget.position.clone().sub(cam.position).dot(dir) - 2 * viewH;
+  gizmoCam.position.addScaledVector(dir, s);
+  gizmoCam.updateMatrixWorld(true);
+  return gizmoCam;
+}
+/** TransformControls for this tab's view: its camera, and its drag plane (100 m as built) scaled to the view and to the
+ *  size of the coordinates, so that arrows and the free ring of handles far out or seen 1 km wide meet it (a press it
+ *  misses would keep the start of the previous drag) */
+function aimTc(tab) {
+  tc.camera = tcCamera(tab);
+  const cam = tab.camera;
+  const view = cam.isOrthographicCamera ? (cam.top - cam.bottom) / cam.zoom : cam.position.distanceTo(gizmoTarget.position);
+  const k = Math.max(1, (view + gizmoTarget.position.length()) * 100 / 1e5);
+  if (tc._plane.scale.x !== k) { tc._plane.scale.setScalar(k); tc._plane.updateMatrixWorld(true); }
+}
+tc.setSpace('world');
+tc.enabled = false;
+gizmoScene.add(tc.getHelper());
+const place = { tab: null, key: '', c0: new THREE.Vector3(), list: [], mode: 'translate', raf: 0, dirty: new Set(), full: null, entered: null, moved: false, selKey: '', selTab: null, gesture: null };
+let gizmoGrab = false; // the pointer went down on a handle: no click, no view rotation
+tc.addEventListener('change', () => requestRender());
+tc.addEventListener('objectChange', () => {
+  place.moved = true;
+  if (ring) gizmoTarget.quaternion.setFromAxisAngle(ring.axis, ring.qa ?? ring.angle).multiply(ring.q0);
+  if (!place.raf) place.raf = requestAnimationFrame(() => { place.raf = 0; flushGizmo(); });
+});
+let ring = null, gizmoPointer = null;
+/** pointer -> vector from the ring center in the ring's plane (null: no hit) */
+function ringVector(e, r) {
+  setRayFromEvent(e, tcCamera(active)); // from in front of the handles (the view camera is placed by the content)
+  const q = raycaster.ray.intersectPlane(r.plane, new THREE.Vector3());
+  return q ? q.sub(r.c) : null;
+}
+/** a ring seen at least this face-on (|axis · view|) turns by where the pointer's ray meets its plane - exact at any tilt
+ *  for a pointer on the drawn ring, and nothing to remember; only nearly in its plane, the drawn line is followed */
+const RING_FACE = 0.05;
+function startRing(e) {
+  ring = null;
+  if (tc.mode !== 'rotate' || !['X', 'Y', 'Z'].includes(tc.axis)) return;
+  const axis = new THREE.Vector3(tc.axis === 'X' ? 1 : 0, tc.axis === 'Y' ? 1 : 0, tc.axis === 'Z' ? 1 : 0);
+  const r = { axis, c: gizmoTarget.position.clone(), q0: gizmoTarget.quaternion.clone(), angle: 0, prev: null, r0: 0, inside: false };
+  r.plane = new THREE.Plane().setFromNormalAndCoplanarPoint(axis, r.c);
+  // how the ring is seen: along the view (orthographic), from the eye to its centre (perspective)
+  const cam = active.camera;
+  const view = cam.isOrthographicCamera ? cam.getWorldDirection(new THREE.Vector3()) : r.c.clone().sub(cam.position).normalize();
+  if (Math.abs(axis.dot(view)) >= RING_FACE) { // around: the angle of the pointer about the center, in the ring's plane
+    r.prev = ringVector(e, r);
+    if (!r.prev || r.prev.lengthSq() === 0) return;
+    r.r0 = r.prev.length();
+    // the angle is that of the pointer from where it was pressed (+ whole turns, - jumps skipped through the centre):
+    // back on the pressed pixel it is exactly where it was
+    Object.assign(r, { v0: r.prev.clone(), raw: 0, turns: 0, skip: 0, px0: [e.clientX, e.clientY], cam0: ringCamKey(active.camera), rad: ringRadius() });
+    ring = r;
+    return;
+  }
+  // nearly edge-on: the grabbed point of the ring, and the screen direction in which it turns forward
+  setRayFromEvent(e, tcCamera(active));
+  const hit = raycaster.intersectObject(tc._gizmo.picker.rotate, true).find((h) => h.object.name === tc.axis);
+  if (!hit) return;
+  const g = hit.point.clone().sub(r.c);
+  g.addScaledVector(axis, -g.dot(axis));
+  if (!(g.length() > 0)) return;
+  // the drawn ring (radius 0.5 of the handle's scale), not the wider invisible picker the ray hit
+  const R = ringRadius();
+  if (R) g.setLength(R);
+  Object.assign(r, { linear: true, g, at: 0 }); // the pointer follows the visible ring line
+  // angles count from where the press is on that line: a press without motion turns nothing
+  r.at = nearestRingAngle(r, e, 0);
+  r.base = r.at;
+  r.seen = new Map([[`${e.clientX},${e.clientY}`, r.at]]); // angle per pixel visited
+  r.camKey = ringCamKey(active.camera);
+  ring = r;
+}
+/** world radius of the drawn ring of the grabbed axis (0.5 of its handle's scale); 0: none */
+function ringRadius() {
+  const handle = tc._gizmo.picker.rotate.children.find((o) => o.name === tc.axis);
+  return handle ? handle.getWorldScale(new THREE.Vector3()).x * 0.5 : 0;
+}
+/** what the screen positions depend on: the camera's pose and projection, but not its clip range (depth only) */
+function ringCamKey(cam) {
+  const p = cam.projectionMatrix.elements;
+  return cam.matrixWorld.elements.join(',') + '|' + p.filter((_, i) => i !== 10 && i !== 14).join(',');
+}
+/** the angle (searched around `from`) whose point of the drawn ring is nearest to the pointer on the screen */
+function nearestRingAngle(r, e, from) {
+  const cr = canvas.getBoundingClientRect();
+  const px = e.clientX - cr.left, py = e.clientY - cr.top;
+  const rot = new THREE.Quaternion(), q = new THREE.Vector3();
+  const d2 = (a) => {
+    q.copy(r.g).applyQuaternion(rot.setFromAxisAngle(r.axis, a)).add(r.c).project(active.camera);
+    return ((q.x + 1) / 2 * cr.width - px) ** 2 + ((1 - q.y) / 2 * cr.height - py) ** 2;
+  };
+  let at = from;
+  // ±0.3 rad around it (nearer to it wins ties); a fast pointer: search on from the edge reached
+  for (let it = 0; it < 12; it++) {
+    let best = at, bestD = Infinity, bestK = 0;
+    for (let k = -60; k <= 60; k++) {
+      const a = at + k * 0.005;
+      q.copy(r.g).applyQuaternion(rot.setFromAxisAngle(r.axis, a)).add(r.c).project(active.camera);
+      const sx = (q.x + 1) / 2 * cr.width, sy = (1 - q.y) / 2 * cr.height;
+      const dd = (sx - px) ** 2 + (sy - py) ** 2 + Math.abs(k) * 1e-6;
+      if (dd < bestD) { bestD = dd; best = a; bestK = k; }
+    }
+    at = best;
+    if (Math.abs(bestK) < 60) break;
+  }
+  // stuck on the far side of a thin ellipse (the pointer came back beside the way it went): more than 4 px from the
+  // pointer while another point of the ring is far nearer - it goes there
+  const here = d2(at);
+  if (here > 16) {
+    let g = at, gd = here;
+    for (let a = at - Math.PI; a < at + Math.PI; a += 0.005) { const dd = d2(a); if (dd < gd) { gd = dd; g = a; } }
+    if (gd < here / 4) at = g;
+  }
+  return at;
+}
+function stepRing(e) {
+  turnRing(e);
+  // applied here too: TransformControls only reports a change where its own (finite) drag plane is hit
+  gizmoTarget.quaternion.setFromAxisAngle(ring.axis, ring.qa ?? ring.angle).multiply(ring.q0);
+  place.moved = true;
+  if (!place.raf) place.raf = requestAnimationFrame(() => { place.raf = 0; flushGizmo(); });
+  requestRender();
+}
+function turnRing(e) {
+  if (ring.linear) { // the visible (thin) ellipse: follow the pointer along it from the current angle
+    // a thin ellipse folds back on itself (at a fold a pixel lies on both sides): a pixel this drag has been on gives
+    // the angle it had there - back along the same way (or a pixel of jitter) ends where it was
+    // the visited pixels belong to the view they were seen in (a named view, a zoom: their angles no longer hold)
+    const ck = ringCamKey(active.camera);
+    if (ck !== ring.camKey) { ring.seen.clear(); ring.camKey = ck; }
+    const R = ringRadius();
+    if (R) ring.g.setLength(R); // the drawn ring now (Fit, a zoom: its world size changes)
+    const key = `${e.clientX},${e.clientY}`, seen = ring.seen.get(key);
+    ring.at = seen !== undefined ? seen : nearestRingAngle(ring, e, ring.at);
+    ring.seen.set(key, ring.at);
+    ring.angle = ring.qa = ring.at - ring.base;
+    return;
+  }
+  const cur = ringVector(e, ring);
+  if (!cur) return;
+  // near the center the direction means nothing: a pointer that went through it (in one step or several) does
+  // not turn the part half a turn
+  // the ring as drawn now (Fit, zoom): the dead zone, and the last sample taken at the old size scaled with it
+  const R = ringRadius();
+  if (R && ring.rad && R !== ring.rad) { ring.prev.multiplyScalar(R / ring.rad); ring.rad = R; }
+  const p = ring.prev, lim = (R || ring.r0) * 0.15;
+  if (cur.length() < lim) { ring.inside = true; return; }
+  const seg = _v3.copy(cur).sub(p), tt = Math.max(0, Math.min(1, -p.dot(seg) / Math.max(seg.lengthSq(), 1e-300)));
+  const passed = ring.inside || _v1.copy(p).addScaledVector(seg, tt).length() < lim;
+  const d = Math.atan2(ring.axis.dot(_v2.crossVectors(p, cur)), p.dot(cur)); // signed step
+  // from the press, (-pi, pi]; on the pressed pixel itself exactly 0 (the ray's origin moves with the clip range)
+  const atPress = e.clientX === ring.px0[0] && e.clientY === ring.px0[1] && ringCamKey(active.camera) === ring.cam0; // same pixel, same view
+  const raw = atPress ? 0 : Math.atan2(ring.axis.dot(_v2.crossVectors(ring.v0, cur)), ring.v0.dot(cur));
+  const dr = raw - ring.raw;
+  if (!passed || Math.abs(d) < Math.PI / 2) ring.turns += Math.round((d - dr) / (2 * Math.PI)); // across +-pi: a turn
+  else ring.skip += dr; // through the centre: a half turn that does not count
+  ring.raw = raw;
+  ring.angle = raw + 2 * Math.PI * ring.turns - ring.skip;
+  ring.qa = raw - ring.skip; // the same orientation without the whole turns (their rounding, about a far pivot)
+  ring.inside = false;
+  ring.prev = cur;
+}
+/** a closed tab: nothing of the placement state may keep it (or its geometry) */
+function forgetPlacement(tab) {
+  if (place.tab === tab) { endGizmoDrag(); place.tab = null; place.list = []; place.key = ''; place.dirty.clear(); }
+  if (place.entered && place.entered.tab === tab) place.entered = null;
+  if (place.selTab === tab) { place.selTab = null; place.selKey = ''; }
+  if (place.gesture && place.gesture.tab === tab) place.gesture = null;
+  if (bodyDrag && bodyDrag.tab === tab) endBodyDrag(null, true);
+}
+/** a handle drag that is cut short (another tab, another mode, Esc) ends as if released */
+function endGizmoDrag() {
+  if (gizmoGrab) { gizmoGrab = false; down = null; clearTimeout(longPressTimer); }
+  if (gizmoPointer !== null) { try { canvas.releasePointerCapture(gizmoPointer); } catch { /* released */ } gizmoPointer = null; }
+  canvas.removeEventListener('pointermove', tc._onPointerMove);
+  if (tc.dragging) tc.pointerUp({ x: 0, y: 0, button: 0 }); // dragging-changed: flush, orbit back
+  else if (active) controls.enabled = !active.loading;
+}
+/** a drag of parts begins / ends: their measurements stay unless the parts end up somewhere else */
+/** during a gesture: every part placed from where it was when the gesture began, by the whole motion D since then
+ *  (no per-frame increments: they would add up rounding, and a group's parts would drift apart) */
+function moveGesture(tab, D) {
+  const g = place.gesture, moved = [];
+  for (const [p, T0] of g.start) {
+    if (!movable(p)) continue;
+    // every part of the gesture belongs to its decision, also one whose placement this step rounds to no change
+    g.moved.add(p);
+    const T = D.clone().multiply(T0 || _I4);
+    { const e = (T0 || _I4).elements; g.peak = Math.max(g.peak || 0, Math.abs(e[12]) + Math.abs(e[13]) + Math.abs(e[14])); }
+    if (p.T && p.T.equals(T)) continue;
+    ensureLocal(p);
+    stampPoses(tab, p);
+    p.T = T;
+    placePart(p, T);
+    moved.push(p);
+  }
+  g.D = D.clone();
+  if (moved.length) partsMoved(tab, moved);
+}
+const gestureOn = (tab) => !!place.gesture && place.gesture.tab === tab;
+function beginGesture(tab, list) {
+  place.gesture = { tab, start: new Map(list.map((p) => [p, p.T ? p.T.clone() : null])),  moved: new Set() };
+}
+function endGesture() {
+  const g = place.gesture;
+  if (!g || g.tab.closed) { place.gesture = null; return; }
+  // A part back where it started up to the rounding of the moves (a move and its way back leave last digits, and
+  // far out those can tip its float32 vertices over) is put back exactly: the same geometry, its measurements hold.
+  // Anything more is a move: its measurements go. The parts of a gesture move rigidly together (each placed by the
+  // gesture's whole motion D from its start): all of them are back (D is the identity up to rounding), or all moved.
+  // The rounding scale counts the largest numbers the placements went through (g.peak), the pivot and the model.
+  const parts = [...g.moved];
+  // the size of the smallest part moved (not the model's, nor the selection's: those may span far apart)
+  let size = Infinity;
+  for (const p of parts) if (!p.box.isEmpty()) size = Math.min(size, p.box.getSize(new THREE.Vector3()).length());
+  if (!(size < Infinity)) size = g.tab.diag;
+  let scale = size + place.c0.length() + (g.peak || 0);
+  for (const p of parts) {
+    const x = (p.T || _I4).elements, y = (g.start.get(p) || _I4).elements;
+    let sp = size + place.c0.length();
+    for (const i of [12, 13, 14]) sp += Math.max(Math.abs(x[i]), Math.abs(y[i]));
+    scale = Math.max(scale, sp);
+  }
+  const ttol = size * 1e-12 + scale * 2e-15;
+  const idLike = (M) => M.elements.every((v, i) => Math.abs(v - (i % 5 === 0 ? 1 : 0)) <= (i >= 12 ? ttol : 1e-12));
+  const near = (p) => { const x = (p.T || _I4).elements, y = (g.start.get(p) || _I4).elements; return x.every((v, i) => Math.abs(v - y[i]) <= (i >= 12 ? ttol : 1e-12)); };
+  const allBack = g.D ? idLike(g.D) : parts.every(near);
+  const real = new Set(allBack ? [] : parts), back = [];
+  // back: also a part loaded unplaced (null) that came back as an exact identity (Reset would think it moved)
+  if (allBack) for (const p of parts) { const b = g.start.get(p); if (!b !== !p.T || (b && !b.equals(p.T))) back.push(p); }
+  for (const p of back) { const b = g.start.get(p); stampPoses(g.tab, p); p.T = b ? b.clone() : null; placePart(p, p.T || _I4); }
+  if (back.length) partsMoved(g.tab, back); // still in the gesture: nothing is dropped for these
+  place.gesture = null;
+  // moved: picks and measurements go that their parts moved away from (each by the pose it was made on)
+  dropStale(g.tab, real);
+}
+tc.addEventListener('dragging-changed', (ev) => {
+  if (ev.value) { place.moved = false; if (place.tab && place.list.length) beginGesture(place.tab, place.list); return; }
+  ring = null;
+  if (place.moved) flushGizmo(); // a click on a handle moves nothing (and keeps the measurements)
+  dragPtr = null;
+  endGesture();
+  place.moved = false;
+  controls.enabled = !!active && !active.loading;
+  syncPlaceUI();
+});
+/** the stand-in object's pose -> placement of the selection */
+function flushGizmo() {
+  if (place.raf) { cancelAnimationFrame(place.raf); place.raf = 0; }
+  const tab = place.tab;
+  if (!tab || tab.closed || !place.list.length) return;
+  const c0 = place.c0;
+  const T = new THREE.Matrix4().compose(gizmoTarget.position, gizmoTarget.quaternion, _ONE).multiply(_pm.makeTranslation(-c0.x, -c0.y, -c0.z));
+  const ref = place.list.find(movable);
+  if (ref && gestureOn(tab) && place.gesture.start.has(ref)) moveGesture(tab, T.clone().multiply(_pm.copy(place.gesture.start.get(ref) || _I4).invert()));
+  else setPlacement(tab, place.list, T);
+  if (dragPtr) cursorQueued = dragPtr;
+}
+const placeInputs = [...document.querySelectorAll('#placeBody input[data-k]')];
+/** placement panel and handles follow the mode, the tab and the selection */
+function syncPlaceUI() {
+  if (!placeReady) return; // called while the module is still starting
+  const tab = active;
+  $('btnAddPart').disabled = $('btnAddPart2').disabled = !tab || tab.loading;
+  const on = mode === 'move' && !!tab && !tab.loading;
+  const shown = (p) => p.visible && p.mesh.visible; // hidden or fully transparent parts get no handles
+  const list = on ? [...tab.selection].filter((p) => movable(p) && shown(p)) : [];
+  // a part pressed (not yet dragged) that is hidden meanwhile: the press is over
+  if (bodyDrag && !bodyDrag.selecting && !shown(bodyDrag.part)) { endBodyDrag(null, true); return; }
+  const key = list.map((p) => p.id).join(',');
+  const fresh = key !== place.key || tab !== place.tab;
+  if (tc.dragging && (fresh || !on)) { endGizmoDrag(); return; } // ends the drag on its own parts, then syncs again
+  const selKey = tab ? [...tab.selection].map((p) => p.id).join(',') : '';
+  const selChanged = selKey !== place.selKey || tab !== place.selTab;
+  place.selKey = selKey; place.selTab = tab;
+  if (bodyDrag && !bodyDrag.selecting && (fresh || selChanged || !on)) { endBodyDrag(null, true); return; }
+  if (fresh) {
+    place.key = key; place.tab = tab;
+    place.dirty.clear();
+    // the pivot: centre of the parts as they are now, expressed where the first part was loaded (the values are
+    // relative to that); for one part it is the centre of its loaded box
+    const b = new THREE.Box3(), inv = list.length ? placeOf(list[0]).clone().invert() : null, m = new THREE.Matrix4();
+    for (const p of list) b.union((p.baseBox || p.box).clone().applyMatrix4(m.copy(inv).multiply(placeOf(p))));
+    if (!b.isEmpty()) b.getCenter(place.c0);
+  }
+  place.list = list;
+  const panel = $('placePanel');
+  // phones: one sheet at the top (the section or joint sheet, when opened, wins)
+  const other = COMPACT.matches && (!$('sectionPanel').classList.contains('hidden') || !$('jointPanel').classList.contains('hidden'));
+  panel.classList.toggle('hidden', !on || other);
+  $('placeTitle').textContent = list.length === 1 ? `배치 · ${list[0].name}` : list.length ? `배치 · 부품 ${list.length}개` : '배치';
+  for (const i of placeInputs) i.disabled = !list.length;
+  $('btnPlaceReset').disabled = !list.some((p) => p.T);
+  $('btnPlaceMove').classList.toggle('on', place.mode === 'translate');
+  $('btnPlaceRot').classList.toggle('on', place.mode === 'rotate');
+  $('placeHint').textContent = !on ? '' : list.length
+    ? '부품을 끌거나 화살표·고리 핸들을 잡아 옮기세요. 값은 처음 위치 기준입니다 (회전: 선택 중심, X→Y→Z 고정축).'
+    : [...tab.selection].some((p) => movable(p)) ? '숨겼거나 투명도 0%인 부품은 옮길 수 없습니다. 표시한 뒤 옮기세요.'
+    : tab.selection.size ? 'URDF 링크 부품은 관절 패널로 움직입니다.'
+      : '옮길 부품을 클릭하세요 (Ctrl+클릭: 여러 개, 트리에서 조립품을 고르면 통째로).';
+  if (list.length) {
+    // the values last entered for this placement are shown as entered (roll/pitch/yaw have several spellings)
+    const T = placeOf(list[0]), ent = place.entered;
+    const v = ent && ent.tab === tab && ent.key === key && ent.c0.equals(place.c0) && ent.T.equals(T) ? ent.v : placementValues(T, place.c0);
+    place.full = v;
+    for (const i of placeInputs) if (!place.dirty.has(i.dataset.k)) i.value = fmt(v[i.dataset.k], 3);
+  } else { place.dirty.clear(); for (const i of placeInputs) i.value = ''; }
+  if (on && list.length) {
+    if (!tc.dragging) {
+      gizmoTarget.position.copy(place.c0).applyMatrix4(placeOf(list[0]));
+      gizmoTarget.quaternion.setFromRotationMatrix(placeOf(list[0]));
+      gizmoTarget.updateMatrixWorld(true);
+    }
+    tc.setMode(place.mode);
+    if (tc.object !== gizmoTarget) tc.attach(gizmoTarget);
+    tc.enabled = !place.tcOff;
+  } else if (tc.object) { tc.detach(); tc.enabled = false; }
+  requestRender();
+}
+function endDrags() { if (tc.dragging || gizmoGrab) endGizmoDrag(); if (bodyDrag) endBodyDrag(null, true); }
+function applyPlaceInputs() {
+  endDrags(); // the drag's last pose first; the typed values then win
+  const tab = active;
+  if (!tab || !place.list.length || !place.full) return;
+  // a field that still shows what was displayed keeps its full-precision value
+  const v = { ...place.full };
+  let changed = false, turned = false;
+  for (const i of placeInputs) {
+    const k = i.dataset.k;
+    if (!place.dirty.has(k)) continue;
+    const n = parseFloat(i.value);
+    if (!Number.isFinite(n) || n === v[k]) continue; // invalid text: the field shows the value again
+    v[k] = n; changed = true;
+    if (k === 'roll' || k === 'pitch' || k === 'yaw') turned = true;
+  }
+  place.dirty.clear();
+  if (!changed) { syncPlaceUI(); return; }
+  const ref = place.list[0], cur = placeOf(ref);
+  // only X / Y / Z changed: the orientation stays exactly as it is
+  const T = turned ? placementMatrix(v, place.c0)
+    : new THREE.Matrix4().makeTranslation(v.x - place.full.x, v.y - place.full.y, v.z - place.full.z).multiply(cur);
+  setPlacement(tab, place.list, T);
+  place.entered = { tab, key: place.key, c0: place.c0.clone(), T: placeOf(ref).clone(), v };
+  syncPlaceUI();
+}
+$('placeBody').addEventListener('input', (e) => { if (e.target.matches('input[data-k]')) place.dirty.add(e.target.dataset.k); });
+$('placeBody').addEventListener('change', (e) => { if (e.target.matches('input[data-k]')) applyPlaceInputs(); });
+$('placeBody').addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.matches('input[data-k]')) { applyPlaceInputs(); e.target.select(); } });
+$('btnPlaceMove').onclick = () => { place.mode = 'translate'; syncPlaceUI(); };
+$('btnPlaceRot').onclick = () => { place.mode = 'rotate'; syncPlaceUI(); };
+$('btnPlaceReset').onclick = () => {
+  endDrags();
+  if (!active) return;
+  resetPlacement(active, place.list);
+  place.key = ''; // the parts of a group may now lie differently from each other: the pivot is derived again
+  syncPlaceUI();
+};
+
+// dragging a part (move mode): it follows the pointer in the plane facing the view through the grabbed point
+let bodyDrag = null;
+// while a part or a handle is dragged, other pointers (a second finger) reach neither the drag nor the view
+const swallowed = new Set();
+for (const t of ['pointerup', 'pointercancel']) window.addEventListener(t, (e) => {
+  if (e.pointerType !== 'touch') return;
+  touchIds.delete(e.pointerId);
+  if (!touchIds.size && place.tcOff) { place.tcOff = false; syncPlaceUI(); } // all fingers up: handles back
+}, true);
+const swallow = (e) => { if (swallowed.has(e.pointerId)) { e.stopPropagation(); if (e.type !== 'pointermove') swallowed.delete(e.pointerId); } };
+for (const t of ['pointermove', 'pointerup', 'pointercancel']) viewportEl.addEventListener(t, swallow, { capture: true });
+viewportEl.addEventListener('pointermove', (e) => { if (ring && e.pointerId === gizmoPointer) stepRing(e); }, { capture: true });
+let dragPtr = null; // the last pointer event of a part / handle drag: picked again after every placement step
+for (const t of ['pointermove', 'pointerup']) viewportEl.addEventListener(t, (e) => {
+  if ((bodyDrag && e.pointerId === bodyDrag.id) || (gizmoGrab && e.pointerId === gizmoPointer)) { cursorQueued = dragPtr = e; }
+}, { capture: true });
+viewportEl.addEventListener('pointerdown', (e) => {
+  if ((bodyDrag && e.pointerId !== bodyDrag.id) || (gizmoGrab && e.pointerId !== gizmoPointer)) {
+    swallowed.add(e.pointerId); e.stopPropagation(); e.preventDefault();
+    if (bodyDrag) clearTimeout(bodyDrag.lp); // two fingers are no long press
+    clearTimeout(longPressTimer);
+    return;
+  }
+  const tab = active;
+  if (mode !== 'move' || e.target !== canvas || !tab || tab.loading || planeDrag) return;
+  if (e.pointerType === 'touch' && touchIds.size && tc.enabled) { // a second finger: two-finger view, handles off
+    tc.enabled = false; place.tcOff = true;
+    return;
+  }
+  if (tc.object && tc.enabled) { // on a handle: the gizmo takes it, the view must not rotate
+    aimTc(tab);
+    tc.pointerHover(tc._getPointer(e));
+    if (tc.axis !== null && e.button === 0) {
+      gizmoGrab = true; gizmoPointer = e.pointerId; controls.enabled = false; camAnim = null;
+      startRing(e);
+      return;
+    }
+  }
+  if (e.button !== 0 || e.shiftKey || e.altKey || (e.pointerType === 'touch' && touchIds.size)) return;
+  const hit = pick(e);
+  if (!hit || !hit.part || !movable(hit.part)) return;
+  e.stopPropagation(); // OrbitControls (on the canvas) must not start rotating
+  e.preventDefault();
+  canvas.setPointerCapture(e.pointerId);
+  const d = bodyDrag = { tab, id: e.pointerId, part: hit.part, x: e.clientX, y: e.clientY, add: e.ctrlKey || e.metaKey, touch: e.pointerType === 'touch',
+    started: false, plane: new THREE.Plane().setFromNormalAndCoplanarPoint(tab.camera.getWorldDirection(new THREE.Vector3()), hit.point),
+    last: hit.point.clone(), next: null, raf: 0, lp: 0 };
+  camAnim = null;
+  // a finger held still opens the menu, as everywhere else
+  if (d.touch) d.lp = setTimeout(() => {
+    if (bodyDrag !== d || d.started) return;
+    endBodyDrag(null, true);
+    ctxPress = d.id;
+    onRightClick({ clientX: d.x, clientY: d.y });
+  }, LONG_PRESS_MS);
+}, { capture: true });
+function dragBodyTo(e) {
+  const d = bodyDrag;
+  if (active !== d.tab) return;
+  if (!d.started) {
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) <= (d.touch ? TOUCH_SLOP : 4)) return;
+    d.started = true;
+    clearTimeout(d.lp);
+    // a part outside the selection becomes the selection (Ctrl: is added to it) and is moved
+    d.selecting = true; // its own selection change does not end it
+    try {
+      if (!d.tab.selection.has(d.part)) selectParts([d.part], d.add);
+      syncPlaceUI();
+    } finally { d.selecting = false; }
+    d.list = place.list.slice(); // what moves: the selection when the drag began
+    beginGesture(d.tab, d.list);
+  }
+  setRayFromEvent(e);
+  const q = raycaster.ray.intersectPlane(d.plane, new THREE.Vector3());
+  if (!q) return;
+  d.next = q;
+  if (!d.raf) d.raf = requestAnimationFrame(() => { d.raf = 0; stepBodyDrag(d); });
+}
+function stepBodyDrag(d) {
+  if (!d.next || active !== d.tab) return;
+  if (!d.origin) d.origin = d.last.clone(); // where the part was grabbed
+  _pv.copy(d.next).sub(d.last);
+  d.last.copy(d.next);
+  d.next = null;
+  if (_pv.lengthSq() === 0 || !d.list) return;
+  if (gestureOn(d.tab)) { _pv.copy(d.last).sub(d.origin); moveGesture(d.tab, _pm.makeTranslation(_pv.x, _pv.y, _pv.z)); }
+  else moveParts(d.tab, d.list, _pm.makeTranslation(_pv.x, _pv.y, _pv.z));
+  if (dragPtr) cursorQueued = dragPtr; // the part moved under a pointer that may stay still
+}
+function endBodyDrag(e, cancelled = false) {
+  const d = bodyDrag;
+  if (!d || (e && e.pointerId !== d.id)) return false;
+  try { canvas.releasePointerCapture(d.id); } catch { /* already released */ }
+  bodyDrag = null;
+  clearTimeout(d.lp);
+  if (d.raf) { cancelAnimationFrame(d.raf); d.raf = 0; }
+  if (d.started) { stepBodyDrag(d); endGesture(); }
+  else if (!cancelled && active === d.tab) { selectParts([d.part], d.add); revealPart(d.tab, d.part); } // a click
+  dragPtr = null;
+  syncPlaceUI();
+  return true;
+}
+placeReady = true;
 
 // ---------------------------------------------------------------- keyboard
 window.addEventListener('keydown', (e) => {
@@ -3196,6 +4267,7 @@ window.addEventListener('keydown', (e) => {
     case 'a': setMode('angle'); break;
     case 'r': setMode('radius'); break;
     case 'g': setMode('face'); break;
+    case 'm': setMode(mode === 'move' ? 'select' : 'move'); break;
     case 'x': $('btnSection').click(); break;
     case 'j': if (!active.robot) return; toggleJointPanel(); break;
     case 'e': $('btnEdges').click(); break;
@@ -3225,18 +4297,19 @@ window.addEventListener('keydown', (e) => {
  *  URDF meshes) come from next to the file or from the files given together.
  *  @param group true for a pick (open dialog, MCP): files picked together with an assembly/URDF only serve as its
  *  references, like a drop. false (command line, Explorer "Open"): every file gets its own tab, as before. */
-function openServerFiles(list, group = true) {
+function openServerFiles(list, group = true, into = null) {
   const hasUrdf = group && list.some((f) => isUrdf(f.name)), hasAsm = group && list.some((f) => isAsm(f.name));
   const isRef = (f) => (hasUrdf && MESH_REF.test(f.name)) || (hasAsm && !isAsm(f.name) && !isUrdf(f.name) && !MESH_REF.test(f.name));
   const refs = list.filter(isRef).length;
   if (refs) toast(`${hasUrdf && hasAsm ? 'URDF·조립품' : hasUrdf ? 'URDF' : '조립품'}과 함께 고른 파일 ${refs}개는 참조용으로만 사용합니다.`);
+  const batch = { parts: [] };
   return list.filter((x) => !isRef(x)).map((f) => {
     // closing the tab (by the user, or a cancelled automation command) stops its downloads too
     const ctl = new AbortController(), signal = ctl.signal;
     const get = (u) => fetch(u, { signal });
-    return loadBuffer(f.name, async (tab) => {
-      tab.abortLoad = () => ctl.abort();
-      if (f.dir) tab.srcDir = f.dir;
+    return (into ? (n, g, z, res) => importBuffer(into, n, g, z, res, batch) : loadBuffer)(f.name, async (job) => { // job: the new tab, or an import
+      job.abortLoad = () => ctl.abort();
+      if (f.dir) job.srcDir = f.dir;
       const r = await get(`/api/file/${f.id}`);
       if (!r.ok) throw new Error(`파일을 읽을 수 없습니다 (${r.status})`);
       return r.arrayBuffer();
@@ -3282,10 +4355,13 @@ function pickedRef(list, owner, want) {
 /** '열기': the desktop app shows the Windows dialog (real paths -> referenced files are found next to the
  *  chosen one); the web version, or a failed dialog, falls back to the browser's file input */
 let pickBusy = false, nativePickFailed = false;
-async function openDialog() {
+let pickInto = null; // the tab the browser picker's files are added to (부품 추가)
+/** @param into a loaded tab: the chosen files' parts are added to it (부품 추가) */
+async function openDialog(into = null) {
+  if (into && (into.closed || into.loading)) return;
   // the browser picker only opens right inside a click: after a failed round trip it may be blocked, so a
   // failure makes the next click (only that one) open the browser picker; the click after tries Windows again
-  if (!LOCAL_SERVER || nativePickFailed) { nativePickFailed = false; $('fileInput').click(); return; }
+  if (!LOCAL_SERVER || nativePickFailed) { nativePickFailed = false; pickInto = into; $(into ? 'addInput' : 'fileInput').click(); return; }
   if (pickBusy) return;
   pickBusy = true;
   try {
@@ -3295,7 +4371,8 @@ async function openDialog() {
     if (r.busy) { toast('파일 선택 창이 이미 열려 있습니다.'); return; }
     if (r.unavailable) throw new Error('unavailable');
     for (const n of r.skipped || []) toast(`지원하지 않는 형식: ${n}`, true);
-    if (r.files && r.files.length) openServerFiles(r.files);
+    if (into && into.closed) return; // the tab to add to was closed while the dialog was open
+    if (r.files && r.files.length) openServerFiles(r.files, true, into);
   } catch {
     nativePickFailed = true;
     toast('Windows 파일 선택 창을 열지 못했습니다. 다시 누르면 브라우저 파일 선택 창이 열립니다 (메시·부품 파일은 함께 선택하세요).', true);
@@ -3304,6 +4381,15 @@ async function openDialog() {
 $('btnOpen').onclick = () => openDialog();
 $('btnOpen2').onclick = () => openDialog();
 $('fileInput').onchange = (e) => { openFiles([...e.target.files]); e.target.value = ''; };
+$('addInput').addEventListener('cancel', () => { pickInto = null; }); // picker closed without files
+$('addInput').onchange = (e) => {
+  const into = pickInto && !pickInto.closed && !pickInto.loading ? pickInto : null;
+  pickInto = null;
+  if (into) openFiles([...e.target.files], into);
+  e.target.value = '';
+};
+$('btnAddPart').onclick = () => openDialog(active);
+$('btnAddPart2').onclick = () => { closeMore(); openDialog(active); };
 let dragDepth = 0;
 window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; $('dropOverlay').classList.remove('hidden'); });
 window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; $('dropOverlay').classList.add('hidden'); } });
@@ -3748,10 +4834,11 @@ function render(now) {
   if (!tab || tab.loading) { labelRenderer.render(emptyScene, defaultCam); return; }
   if (tab.edgeDirty) rebuildEdges(tab);
   updateClipRange(tab);
+  const cam = viewCam(tab);
   const moving = interacting || now - interactEnd < 200 || camAnim;
   for (const e of tab.edgeObjs) e.visible = !(degraded && moving);
   const t0 = performance.now();
-  renderer.render(tab.scene, tab.camera);
+  renderer.render(tab.scene, cam);
   if (tab.caps.length) {
     const edgeVis = tab.edgeObjs.map((e) => e.visible);
     for (const e of tab.edgeObjs) e.visible = false;
@@ -3763,22 +4850,25 @@ function render(now) {
         const o = bin.opacity;
         cap.capMat.opacity = o; cap.capMat.transparent = o < 0.999; cap.capMat.depthWrite = o >= 0.999;
         renderer.clearStencil();
+        // the stencil counts every face of the parts cut by this plane alone: none may fall outside the clip range
+        // fitted to what all planes keep (no depth test here, so the wide range costs nothing)
         tab.scene.overrideMaterial = cap.backMat;
-        renderer.render(tab.scene, tab.camera);
+        renderer.render(tab.scene, wideOf(cam));
         tab.scene.overrideMaterial = cap.frontMat;
-        renderer.render(tab.scene, tab.camera);
+        renderer.render(tab.scene, wideOf(cam));
         tab.scene.overrideMaterial = null;
-        renderer.render(cap.scene, tab.camera);
-        renderer.render(bin.scene, tab.camera);
+        renderer.render(cap.scene, cam);
+        renderer.render(bin.scene, cam);
       }
     }
     tab.parts.forEach((p, i) => { p.mesh.visible = saved[i]; });
     tab.edgeObjs.forEach((e, i) => { e.visible = edgeVis[i]; });
   }
-  renderer.render(tab.overlay, tab.camera);
-  drawOrigin(tab);
+  renderOverlay(tab, cam);
+  drawOrigin(tab, cam);
+  if (tc.object && tc.enabled) { aimTc(tab); renderUnclipped(gizmoScene, cam); }
   lastRenderMs = performance.now() - t0;
-  labelRenderer.render(tab.overlay, tab.camera);
+  labelRenderer.render(tab.overlay, wideOf(cam)); // labels: no depth test, never clipped
   drawTriad(tab.camera);
   frames++;
 }
@@ -3807,16 +4897,17 @@ const originMarker = (() => {
 const ORIGIN_PX = 36;
 let showOrigin = true;
 $('btnOrigin').onclick = () => { showOrigin = !showOrigin; $('btnOrigin').classList.toggle('active', showOrigin); requestRender(); };
-function drawOrigin(tab) {
+function drawOrigin(tab, cam = tab.camera) {
   if (!showOrigin) return;
   originMarker.scale.setScalar(worldPerPixel(tab, originMarker.position) * ORIGIN_PX);
   originMarker.updateMatrixWorld(true);
-  renderer.render(originScene, tab.camera);
+  renderUnclipped(originScene, cam);
 }
 
 function loop(now) {
   requestAnimationFrame(loop);
   if (hoverQueued && !down) processHover();
+  if (cursorQueued) { const e = cursorQueued; cursorQueued = null; if (active && !active.loading) writeCursor(pick(e)); }
   const tab = active;
   if (tab && !tab.loading) {
     if (camAnim && camAnim.tab === tab) { if (!camAnim.step(now)) camAnim = null; needsRender = true; }
@@ -3865,7 +4956,10 @@ window.__sv = {
     return tab;
   },
   snapHit, applySection, sectionHandleAt, fitCylinderFace, workerAssetsReady, poseRobot,
-  faceData, describeEntity, setEntities, viewNormalTo, faceOutline, dxfText, openDxfDialog, actionFace, closestBetween, faceFrame, measurePair,
+  // adding parts and placing them
+  importResult: (tab, name, result) => addImported(tab, name, result), setPlacement, resetPlacement, placementValues, placementMatrix,
+  get place() { return place; }, get gizmo() { return tc; }, get ring() { return ring; }, gizmoTarget, flushGizmo, syncPlaceUI, importBuffer, openFiles,
+  faceData, faceMeasure, setVisible, autoFlip, axisRange, requestRender, viewCam, describeEntity, setEntities, viewNormalTo, faceOutline, dxfText, openDxfDialog, actionFace, closestBetween, faceFrame, measurePair,
   get persistentGeometries() { let n = 0; originScene.traverse((o) => { if (o.geometry) n++; }); return n; },
   get tabs() { return tabs; }, get active() { return active; }, THREE, renderer, controls, setView, setMode, selectParts, pick, pool,
   loadUrl: (url, name) => loadBuffer(name || url.split('/').pop(), async () => (await fetch(url)).arrayBuffer(), 0),
