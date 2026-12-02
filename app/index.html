@@ -26,6 +26,7 @@
   <nav id="tabs"></nav>
   <div class="spacer"></div>
   <div id="topExtra" class="topbar-extra">
+  <button id="btnMold" class="btn">몰드 설계</button>
   <label class="qsel" title="테셀레이션 품질 (새로 여는 파일에 적용)">품질
     <select id="quality">
       <option value="draft">빠름</option>
@@ -275,6 +276,28 @@
   </div>
 </div>
 
+<dialog id="moldDlg">
+  <form method="dialog" class="modal-body dxf">
+    <h3 id="moldTitle">포팅 몰드 설계</h3>
+    <label class="dxf-row">부품 <select id="moldPart"></select></label>
+    <fieldset id="moldSettings">
+      <label class="dxf-row">분할면 <select id="moldAxis">
+        <option value="auto">자동 · 가장 얇은 방향</option>
+        <option value="2">XY 평면</option><option value="1">XZ 평면</option><option value="0">YZ 평면</option>
+      </select></label>
+      <label class="dxf-row">분할 위치 (%) <input id="moldPercent" type="number" min="0.01" max="99.99" step="any" value="50" required></label>
+      <label class="dxf-row">벽 두께 (mm) <input id="moldWall" type="number" min="0.01" step="any" value="5" required></label>
+      <label><input id="moldPins" type="checkbox"> 정렬 핀 2개</label>
+      <label><input id="moldInsert" type="checkbox"> 하부 코어 인서트</label>
+    </fieldset>
+    <label class="dxf-row" id="moldExport">형식 <select id="moldFormat">
+      <option value="stl">STL</option><option value="step">STEP (삼각면 솔리드)</option>
+    </select></label>
+    <p id="moldMessage" role="status"></p>
+    <div class="upd-actions"><button id="moldRun" class="btn primary">생성</button>
+      <button type="button" id="moldClose" class="btn">닫기</button></div>
+  </form>
+</dialog>
 <div id="help" class="modal hidden">
   <div class="modal-body">
     <h3>조작 방법</h3>

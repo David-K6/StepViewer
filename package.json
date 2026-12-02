@@ -4,6 +4,7 @@
   "description": "Lightweight STEP/IGES viewer (single exe)",
   "main": "server.js",
   "scripts": {
+    "moldtest": "node scripts/moldtest.mjs",
     "prestart": "node scripts/vendor.js",
     "start": "node server.js",
     "vendor": "node scripts/vendor.js",
@@ -24,6 +25,7 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "manifold-3d": "^3.5.5",
     "occt-import-js": "^0.0.23",
     "three": "^0.187.0",
     "three-mesh-bvh": "^0.9.17"

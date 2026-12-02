@@ -1,3 +1,5 @@
+import { STLExporter } from 'three/addons/STLExporter.js';
+import { facetedStep } from './mold-step.mjs';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/OrbitControls.js';
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/CSS2DRenderer.js';
@@ -258,6 +260,7 @@ function activateTab(tab, force = false) {
     active.overlay.traverse((o) => { if (o.isCSS2DObject) o.element.style.display = 'none'; });
   }
   active = tab;
+  $('btnMold').textContent = tab?.mold ? '몰드 내보내기' : '몰드 설계';
   if (tab) {
     controls.object = tab.camera;
     controls.target = tab.target;
@@ -4443,6 +4446,7 @@ placeReady = true;
 
 // ---------------------------------------------------------------- keyboard
 window.addEventListener('keydown', (e) => {
+  if ($('moldDlg').open) return;
   if (e.key === 'Escape' && !$('dxfDlg').classList.contains('hidden')) { e.preventDefault(); closeDxfDialog(); return; }
   if (e.key === 'Escape' && $('topExtra').classList.contains('open')) { closeMore(); return; }
   if (e.key === 'Escape' && document.body.classList.contains('drawer-open')) { setDrawer(false); return; }
@@ -4600,6 +4604,73 @@ async function openDialog(into = null) {
   } finally { pickBusy = false; }
 }
 $('btnOpen').onclick = () => openDialog();
+let moldSource, moldWorker;
+const moldDialog = $('moldDlg');
+$('btnMold').onclick = () => {
+  closeMore();
+  if (!active?.parts.length || active.loading) return toast('먼저 원형 모델을 여세요.');
+  moldSource = active;
+  const exporting = !!active.mold;
+  $('moldTitle').textContent = exporting ? '몰드 부품 내보내기' : '포팅 몰드 설계';
+  $('moldRun').textContent = exporting ? '내보내기' : '생성';
+  $('moldSettings').hidden = exporting;
+  $('moldSettings').disabled = exporting;
+  $('moldExport').hidden = !exporting;
+  $('moldPart').replaceChildren(...active.parts.map((p,i) => new Option(p.name || '부품 '+(i+1),i)));
+  const selected = active.parts.findIndex(p => active.selection.has(p));
+  if (selected >= 0) $('moldPart').selectedIndex = selected;
+  $('moldMessage').textContent = exporting ? '부품별로 파일을 저장합니다.' : '주입구는 분할면에 수직인 상형에 생성됩니다.';
+  moldDialog.showModal();
+};
+$('moldClose').onclick = () => moldDialog.close();
+moldDialog.onclose = () => {
+  moldWorker?.terminate();
+  moldWorker = null;
+  $('moldRun').disabled = false;
+};
+moldDialog.querySelector('form').onsubmit = e => {
+  e.preventDefault();
+  if (moldSource.closed) return moldDialog.close();
+  const part = moldSource.parts[Number($('moldPart').value)];
+  const g = part.mesh.geometry, position = g.attributes.position.array, index = g.index.array;
+  if (moldSource.mold) {
+    const format = $('moldFormat').value;
+    const data = format === 'step' ? facetedStep(position,index) : new STLExporter().parse(part.mesh,{binary:true});
+    const link = document.createElement('a');
+    link.download = moldSource.name+'-'+(part.name || 'part')+'.'+format;
+    link.href = URL.createObjectURL(new Blob([data]));
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href),30000);
+    return;
+  }
+  const options = { axis: $('moldAxis').value, percent: $('moldPercent').valueAsNumber, wall: $('moldWall').valueAsNumber,
+    pins: $('moldPins').checked, insert: $('moldInsert').checked };
+  const worker = moldWorker = new Worker(new URL('./mold-worker.mjs',import.meta.url),{type:'module'});
+  $('moldRun').disabled = true;
+  $('moldMessage').textContent = '몰드 계산 중…';
+  const finish = message => {
+    worker.terminate();
+    moldWorker = null;
+    $('moldRun').disabled = false;
+    $('moldMessage').textContent = message || '';
+  };
+  worker.onerror = e => finish(e.message || '몰드 엔진을 불러오지 못했습니다.');
+  worker.onmessage = ({data}) => {
+    finish(data.error);
+    if (data.error || moldSource.closed) return;
+    const tab = createTab(moldSource.name+'-mold');
+    try {
+      buildModel(tab,{meshes:data.meshes,tree:{name:'포팅 몰드',meshes:data.meshes.map((_,i)=>i)}});
+      for (const p of tab.parts) p.material.flatShading = true;
+      tab.loading = false;
+      tab.mold = true;
+      activateTab(tab);
+      scheduleBvhBuild(tab);
+      moldDialog.close();
+    } catch (err) { closeTab(tab); $('moldMessage').textContent = err.message; }
+  };
+  worker.postMessage({position,index:new Uint32Array(index),options});
+};
 $('btnOpen2').onclick = () => openDialog();
 $('fileInput').onchange = (e) => { openFiles([...e.target.files]); e.target.value = ''; };
 $('addInput').addEventListener('cancel', () => { pickInto = null; }); // picker closed without files

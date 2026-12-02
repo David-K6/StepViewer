@@ -8,6 +8,10 @@ const nm = path.join(root, 'node_modules');
 const out = path.join(root, 'app', 'vendor');
 
 const files = [
+  ['manifold-3d/LICENSE', 'manifold-LICENSE.txt'],
+  ['manifold-3d/manifold.js', 'manifold.mjs'],
+  ['manifold-3d/manifold.wasm', 'manifold.wasm'],
+  ['three/examples/jsm/exporters/STLExporter.js', 'addons/STLExporter.js'],
   ['three/build/three.module.js', 'three.module.js'],
   ['three/build/three.core.js', 'three.core.js'],
   ['three/examples/jsm/controls/OrbitControls.js', 'addons/OrbitControls.js'],

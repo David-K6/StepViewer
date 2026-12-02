@@ -12,6 +12,12 @@ A lightweight STEP / IGES / BREP / **SolidWorks (SLDPRT, SLDASM)** / **Parasolid
 - StepViewer quits automatically once the last viewer window is closed. The log is written to `%TEMP%\StepViewer.log`.
 - **Updates:** "업데이트 확인" (top right) compares the running version with the latest GitHub release. If a newer one exists, "업데이트" downloads it, replaces `StepViewer.exe` in place and restarts (open files are closed; the window reloads itself). The exe's folder must be writable; otherwise download it from the releases page. Versions before 0.0.4 have no updater, so install 0.0.4 once by hand.
 
+## Potting molds
+
+Open the master model and choose **몰드 설계** (inside ⋮ on mobile). Select one closed solid, set the mold wall thickness in millimeters and choose a parting plane. Automatic mode opens along the shortest bounding-box axis. XY, XZ and YZ allow a manual direction. The split percentage runs from the minimum to the maximum coordinate of the master along that axis. Check the opening direction for undercuts before fabrication.
+
+The result opens in a separate tab with upper and lower cavity blocks and a pour hole through the upper block. Optional alignment pins have matching blind seats in both halves. The optional flanged core insert enters through the lower half. Use the model tree to hide a half and inspect the cavity. Choose **몰드 내보내기** to save each component as binary STL or a faceted STEP solid in millimeters. Surface accuracy follows the mesh loaded in the viewer.
+
 ## Web version
 
 The same viewer runs in the browser at **https://david-k6.github.io/StepViewer/** with nothing to install. Files are parsed inside the browser and are never uploaded; parsed models are cached in the browser (IndexedDB).

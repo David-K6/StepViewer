@@ -12,7 +12,7 @@ const web = path.join(root, 'build', 'web');
 const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 const PORT = 48000 + Math.floor(Math.random() * 50);
 const BASE = '/StepViewer/';
-const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm', '.json': 'application/json' };
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm', '.json': 'application/json' };
 const fails = [];
 const check = (cond, msg, extra = '') => { console.log(`${cond ? 'PASS' : 'FAIL'}  ${msg}${extra ? '  ' + extra : ''}`); if (!cond) fails.push(msg); };
 
@@ -65,6 +65,41 @@ const check = (cond, msg, extra = '') => { console.log(`${cond ? 'PASS' : 'FAIL'
     const again = await ev(() => window.__sv.tabs[window.__sv.tabs.length - 1].loadInfo || '');
     check(/캐시|cache/i.test(again), 'second open of the same file comes from the cache', again);
 
+    await ev(async () => {
+      const T = window.__sv.THREE;
+      const { STLExporter } = await import('three/addons/STLExporter.js');
+      const cylinder = new T.Mesh(new T.CylinderGeometry(10,10,8,32));
+      const stl = new STLExporter().parse(cylinder,{binary:true});
+      await window.__sv.openFiles([new File([stl],'round-master.stl')]);
+    });
+    await page.waitForFunction(() => window.__sv.active?.name === 'round-master.stl' && !window.__sv.active.loading);
+    await page.click('#btnMold');
+    await page.click('#moldPins');
+    await page.click('#moldInsert');
+    await page.click('#moldRun');
+    await page.waitForFunction(() => window.__sv.active.mold || !document.querySelector('#moldRun').disabled);
+    check(await ev(() => window.__sv.active.parts.length === 5 && window.__sv.active.mold),
+      'round master generates two halves, two pins and a core', await page.$eval('#moldMessage',e => e.textContent));
+    for (const format of ['stl','step']) {
+      const blob = await ev(async format => {
+        const tab = window.__sv.tabs.find(t => t.mold);
+        [...document.querySelectorAll('#tabs .tab')][window.__sv.tabs.indexOf(tab)].click();
+        document.querySelector('#btnMold').click();
+        document.querySelector('#moldFormat').value = format;
+        let href;
+        const original = HTMLAnchorElement.prototype.click;
+        try {
+          HTMLAnchorElement.prototype.click = function () { href = this.href; };
+          document.querySelector('#moldRun').click();
+        } finally { HTMLAnchorElement.prototype.click = original; }
+        document.querySelector('#moldClose').click();
+        return href;
+      }, format);
+      await ev(async (url,fmt) => window.__sv.loadUrl(url,'roundtrip.'+fmt).then(() => true),blob,format);
+      check(await ev(fmt => window.__sv.active.name === 'roundtrip.'+fmt && window.__sv.active.triCount > 0,format),
+        'reopens exported mold half as '+format);
+    }
+
     // a SolidWorks assembly selected together with its part files (the browser has no access to sibling files)
     const asmDir = path.join(root, 'testfiles', 'sw', 'handcam');
     if (fs.existsSync(asmDir)) {
@@ -96,6 +131,7 @@ const check = (cond, msg, extra = '') => { console.log(`${cond ? 'PASS' : 'FAIL'
     check(requests.every((u) => u.startsWith(BASE)), 'every asset is loaded relative to the sub path', requests.filter((u) => !u.startsWith(BASE)).join(' '));
     check(errors.length === 0, 'no console errors', errors.slice(0, 5).join(' | '));
   } catch (e) {
+    console.error(errors);
     check(false, 'exception', String(e && e.stack || e));
   } finally {
     await browser.close();
