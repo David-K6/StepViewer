@@ -311,3 +311,8 @@ body { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
   #measurePanel, #entityPanel { max-height: 55%; left: auto; width: min(320px, 40vw); }
   .modal-body table { font-size: 12px; }
 }
+#moldDlg { padding: 0; border: 0; border-radius: 10px; color: inherit; background: transparent; max-width: 96vw; }
+#moldDlg::backdrop { background: rgb(0 0 0 / 50%); }
+#moldDlg [hidden] { display: none; }
+#moldPart { min-width: 0; max-width: 100%; }
+#moldSettings { border: 0; padding: 0; margin: 0; min-width: 0; }

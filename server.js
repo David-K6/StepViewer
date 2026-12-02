@@ -70,7 +70,8 @@ function getBuildId() {
   if (!sea) return (buildId = 'dev');
   const h = crypto.createHash('sha1').update(getVersion());
   for (const f of ['index.html', 'main.js', 'worker.js', 'swfile.js', 'xtfile.js', 'stlfile.js', 'urdffile.js', 'style.css', 'vendor/three.module.js', 'vendor/three.core.js',
-    'vendor/three-mesh-bvh.module.js', 'vendor/occt-import-js.js', 'vendor/addons/OrbitControls.js', 'vendor/addons/TransformControls.js', 'vendor/addons/CSS2DRenderer.js']) {
+    'vendor/three-mesh-bvh.module.js', 'vendor/occt-import-js.js', 'vendor/addons/OrbitControls.js', 'vendor/addons/TransformControls.js', 'vendor/addons/CSS2DRenderer.js',
+    'mold.mjs', 'mold-worker.mjs', 'mold-step.mjs', 'vendor/manifold.mjs', 'vendor/manifold.wasm', 'vendor/addons/STLExporter.js']) {
     const b = getAsset(f);
     h.update(f).update(b || '');
   }
