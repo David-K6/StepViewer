@@ -87,6 +87,7 @@
       <div class="group">
         <button class="tool hidden" id="btnJoints" title="관절 움직이기 (J)">⟲<small>관절</small></button>
         <button class="tool" id="btnSection" title="단면 보기 (X)">◧<small>단면</small></button>
+        <button class="tool" id="btnExplode" title="분해도: 부품 묶음을 방향·거리·시간으로 벌려 보기 (B)">⇕<small>분해</small></button>
         <button class="tool" id="btnEdges" title="모서리 표시 (E)">▦<small>모서리</small></button>
         <button class="tool active" id="btnOrigin" title="원점 표시 (O)">⊕<small>원점</small></button>
         <button class="tool" id="btnProj" title="원근/직교 투영 전환 (P)">◇<small>원근</small></button>
@@ -170,6 +171,24 @@
         <label title="Yaw: Z축">Y<input type="number" step="5" data-k="yaw"></label>
       </div>
       <div id="placeHint" class="hint"></div>
+    </div>
+
+    <div id="explodePanel" class="floating hidden">
+      <div class="panel-head"><span id="explodeTitle">분해도</span>
+        <div class="row-btns">
+          <button class="btn sm" id="btnExAdd" title="선택한 부품을 한 묶음으로 움직이는 단계를 추가 (트리에서 조립품을 고르면 통째로)">＋ 선택 부품</button>
+          <button class="btn sm" id="btnExClear" title="모든 단계 지우기">모두 지우기</button>
+        </div>
+      </div>
+      <div class="ex-play">
+        <button class="btn sm" id="btnExHome" title="조립 상태 (0초)">⏮</button>
+        <button class="btn sm" id="btnExPlay" title="재생 / 일시정지">▶</button>
+        <button class="btn sm" id="btnExEnd" title="분해 상태 (끝)">⏭</button>
+        <input type="range" id="exTime" min="0" max="1000" value="0" step="1" aria-label="분해 시간">
+        <span id="exTimeVal">0.0 / 0.0 s</span>
+      </div>
+      <div id="exList" class="exlist"></div>
+      <div id="exHint" class="hint"></div>
     </div>
 
     <div id="measurePanel" class="floating hidden">
@@ -302,11 +321,12 @@
       <tr><td>X / E / O / P</td><td>단면 / 모서리 / 원점 표시 / 원근·직교</td></tr>
       <tr><td>M</td><td>이동 모드: 부품을 끌어 옮기기, 화살표·고리 핸들로 축 이동·회전 (고리는 5° 단위에 ±0.5° 안에서 붙음), 배치 패널에 X·Y·Z(mm)·Roll·Pitch·Yaw(°) 입력, 원위치</td></tr>
       <tr><td>＋ 부품 추가</td><td>다른 파일의 부품을 열린 탭에 추가: 파일 원점이 커서를 따라다니고(반투명), 클릭한 곳에 놓임 (Esc: 추가 취소)</td></tr>
+      <tr><td>B</td><td>분해도 패널: 선택한 부품(트리에서 조립품을 고르면 통째로)을 한 단계로 추가하고 방향·거리(mm)·시작·길이(초)를 정한 뒤 재생 (분해된 동안에는 측정·이동·단면·부품 추가를 쓸 수 없음, ⏮로 조립 상태)</td></tr>
       <tr><td>J</td><td>URDF 관절 패널: 슬라이더·숫자로 관절 각도(직선 관절은 mm) 변경, 이름 클릭 시 그 관절이 움직이는 부품 선택</td></tr>
       <tr><td>단면 평면 드래그</td><td>단면 패널이 열려 있을 때 파란 평면을 왼쪽 드래그하면 단면 위치 이동</td></tr>
       <tr><td>0 1 3 7 (Ctrl: 반대편)</td><td>등각 / 정면 / 우측 / 평면 뷰</td></tr>
       <tr><td>Ctrl+O / Ctrl+W / Ctrl+Tab</td><td>열기 / 탭 닫기 / 탭 전환</td></tr>
-      <tr><td>Ctrl+Z / Ctrl+Shift+Z (Ctrl+Y)</td><td>되돌리기 / 다시 실행 (탭마다 10단계: 배치·부품 추가·숨기기·색·투명도·측정·관절)</td></tr>
+      <tr><td>Ctrl+Z / Ctrl+Shift+Z (Ctrl+Y)</td><td>되돌리기 / 다시 실행 (탭마다 10단계: 배치·부품 추가·숨기기·색·투명도·측정·관절·분해도 단계)</td></tr>
       <tr><td>Esc</td><td>측정 취소, 면·모서리·점 해제, 선택 해제</td></tr>
       <tr><td>Delete</td><td>마지막 측정 삭제</td></tr>
       <tr><td>Shift+C</td><td>모든 측정과 선택 취소</td></tr>
@@ -315,6 +335,7 @@
     <button class="btn" id="btnHelpClose">닫기</button>
   </div>
 </div>
+<script src="explode.js"></script>
 <script type="module" src="main.js"></script>
 </body>
 </html>

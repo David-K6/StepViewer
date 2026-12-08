@@ -35,8 +35,9 @@ The same viewer runs in the browser at **https://david-k6.github.io/StepViewer/*
 | Pick faces / edges / vertices | Click a selected part again to pick the face, edge or vertex under the cursor (click it again to release it). One pick shows its data: face area and plane normal or cylinder radius, edge length and line direction or arc radius, vertex coordinates. A second pick (on the same part, or on another part selected with Ctrl+click) shows the shortest distance with ΔX/ΔY/ΔZ, the angle between planes or lines, the distance between parallel planes, lines or cylinder axes and between circle centers. "측정에 추가" keeps it in the measurement list; Esc releases the picks. |
 | Add parts to an open file | "부품 추가" (next to "+ 열기"; on phones under ⋮) or the right-click menu adds the parts of other files (STEP, IGES, BREP, STL, OBJ, X_T, SLDPRT/SLDASM) to the open tab. Once loaded, the origin of the added file follows the cursor, with the parts at 50 % opacity: over the model it sits on the point under the cursor (snapping to vertices and edges), elsewhere on the plane facing the view through its centre. A click puts it there (on a touch screen: a tap); the parts become opaque, selected and ready to move. Esc cancels the add. Each added file becomes a node at the end of the tree. A URDF robot cannot be added (open it as its own tab). While it loads, the tab shows a spinner; closing the tab cancels it. |
 | Move / rotate parts | M (or ✥ 이동 in the toolbar, or "이동·회전 (배치)" in the right-click menu) moves the selection. Drag a selected part: it follows the pointer in the plane facing the view. Or drag the handles: arrows move along X/Y/Z, squares in a plane, the centre in the view plane; "회전" switches to rings that turn about X/Y/Z; a ring catches on whole 5° steps of the turn when within ±0.5°, and the angle turned shows next to the pointer. The placement panel takes exact values: X, Y, Z in mm and roll, pitch, yaw in degrees (fixed axes X → Y → Z, about the centre of the selection), relative to where the parts were loaded. "원위치" puts them back. Several selected parts move together, and the files added in one go are selected together. Measurement, sections, face picks and DXF export use the moved geometry; measurements and picks made on a part are removed when it moves (a drag that ends where it started, or a pose that leaves its geometry the same, keeps them). On a touch screen one finger drags (a second finger is ignored until it lifts) and a long press still opens the menu. Links of a URDF robot move with their joints, not here. Positions are not saved to a file. See [precision limits](#placing-parts-precision-limits). |
-| Undo / redo | Ctrl+Z undoes, Ctrl+Shift+Z (or Ctrl+Y) redoes, up to 10 steps per tab: placing parts (drags, rings, values, 원위치), adding parts, hiding and showing, part color and opacity, measurements added or deleted, and URDF joints. A drag, or one slider or color drag, is one step. The view, the selection, sections and the tool are not undone. |
+| Undo / redo | Ctrl+Z undoes, Ctrl+Shift+Z (or Ctrl+Y) redoes, up to 10 steps per tab: placing parts (drags, rings, values, 원위치), adding parts, hiding and showing, part color and opacity, measurements added or deleted, URDF joints, and exploded-view steps (not its time). A drag, or one slider or color drag, is one step. The view, the selection, sections and the tool are not undone. |
 | Robot joints (URDF) | J opens the joint panel: a slider and number box per joint (deg / mm) within the URDF limits, "한계 무시" to lift them, "초기화" for the start pose. Hover a row to see its axis; click a joint name to select what it moves. See [URDF robots](#urdf-robots-and-stl--obj). |
+| Exploded view | B (or ⇕ 분해 in the toolbar) opens the exploded-view panel. Select parts (in the tree, picking an assembly takes all of it) and press "＋ 선택 부품": they become one step that moves them together in a straight line. Each step has a direction (±X/±Y/±Z or any vector, world coordinates), a distance in mm (negative: the other way), a start and a duration in seconds; a new step starts when the ones before end and goes up by the height of its parts. A part in several steps moves by their sum. ▶ plays (eased in and out), the slider goes to any time, ⏮ / ⏭ show it assembled / fully exploded; ⟳ gives a step the current selection, a click on its name selects its parts. It is only a view: the geometry, placements and measurements stay as they are, and the plan is undoable (Ctrl+Z). While the model is exploded, tools that read the geometry are off - measuring, face / edge / point picks, moving and adding parts, sections - and measurements are hidden; a section that is on keeps the model assembled. The plan is not saved to a file. Automation: `get_tree`, `set_explode_plan`, `set_explode_time`. See [exploded view](#exploded-view-분해도). |
 | Face actions | Right-click a picked face: "면에 수직으로 보기" turns the view to look straight at it. For a plane, "DXF로 내보내기…" writes the face outline seen from its front (LINE / ARC / CIRCLE, holes included) in mm, cm, m, µm, inch or ft to the folder and file name you choose. In the web version the browser's save dialog is used. |
 
 ## Placing parts: precision limits
@@ -48,6 +49,42 @@ Placement works in double precision and the geometry is drawn in float32, as in 
 - **Rings seen exactly edge-on.** A rotation ring seen within about 3° of its own plane is drawn as a thin line and followed along that line. Where the line folds back on itself one pixel lies on both sides, so the turn may go either way there. Pressing without moving, a pixel of jitter and an exact retrace still end unturned.
 - **Section handles at rounding distance.** A face less than one float32 step from a section plane is treated as lying on it (the plane's handle can take the press).
 - **Measurements after tiny moves.** A move smaller than the rounding of the part's own coordinates (about 10^-12 of its size) keeps its measurements and picks.
+
+## Exploded view (분해도)
+
+An exploded view pulls groups of parts apart along straight lines, step by step, and plays it as an animation.
+
+**Making one**
+
+1. Press B (or ⇕ 분해 in the toolbar). The panel opens at the bottom left.
+2. Select the parts that move together. Click an assembly in the model tree to take all of its parts (for example a whole circuit board), or Ctrl+click parts in the view.
+3. Press "＋ 선택 부품". The selection becomes a step: by default it goes up (+Z) by its own height plus a margin, for 1 s, starting when the steps before it end.
+4. Adjust the step in its row:
+   - direction: ±X, ±Y, ±Z, or "사용자" for any vector X / Y / Z (its length does not matter);
+   - 거리: distance in mm (negative goes the other way);
+   - 시작 / 길이: start time and duration in seconds (at least 0.01 s). Steps may overlap in time.
+   - ⟳ gives the step the current selection, ✕ removes it, a click on its name selects its parts.
+5. Repeat for the other groups. A part may be in several steps (for example up first, then sideways); it moves by their sum.
+
+**Showing it**
+
+▶ plays from the current time to the end (from the start when it is at the end), ⏸ pauses. The slider shows any moment; ⏮ shows the model assembled, ⏭ fully exploded. Motions ease in and out. The pose depends only on the time, so going back and forth always gives the same picture. Rotating, zooming, selecting parts, hiding and showing work as usual, and "맞추기" fits the exploded parts. Switching tabs pauses the playback.
+
+**What it does not change**
+
+It is only a view: the parts' geometry, their placements (이동), measurements and joints stay as they are. Adding, editing and removing steps are undone with Ctrl+Z like other changes (the time is not). While the model is exploded (any part away from its place):
+
+- measuring, face / edge / point picks, moving and adding parts, and sections are off (⏮ brings them back); a tool picked in another tab turns off when you come back;
+- measurements are hidden and come back when it is assembled again;
+- if a section is on, the model stays assembled until the section is turned off.
+
+The plan lives with the open tab and is not saved to a file.
+
+**With an agent (MCP)**
+
+`get_tree` lists the model tree with node ids (assemblies with their part count, single parts with their part id); `get_model` gives every part an id (names can repeat, ids cannot). `set_explode_plan` takes the steps by node ids and / or part ids, `axis` or `direction`, `distance_mm`, optional `start_s` and `duration_s`; the whole plan is checked before anything changes. `set_explode_time` shows a time (`time_s`) or `at: "start" | "end"`, and `screenshot` captures it. For example: "Open jig.step and make an exploded view: lift the platform 120 mm, then the flexure 85 mm, then the three sensor boards 40 mm, and show it half way."
+
+**Not (yet) included:** directions found automatically, checks that the parts can really come out without colliding, the disassembly order, rotating or screwing motions, and exporting the animation as a video.
 
 ## Parasolid files (X_T)
 
@@ -130,6 +167,7 @@ If the viewer is not running, the first tool call starts it and opens its window
 - "Bend index_mcp to 60° and index_pip to 45°, look from the front and take a screenshot."
 - "Open part.step, cut it at x = 12 mm and tell me the bounding box of the bracket."
 - "Close the hand step by step and check that no finger passes its limit."
+- "Make an exploded view of jig.step: lift the cover, then the boards, and show it half way."
 
 A typical sequence: `open_files` → `get_joints` → `set_joints` → `set_view` → `screenshot`. Lengths are in mm and angles in degrees, in the model's world coordinates.
 
@@ -140,15 +178,19 @@ A typical sequence: `open_files` → `get_joints` → `set_joints` → `set_view
 | `viewer_status` | open tabs: parts, triangles, bounding box (mm), robot joints |
 | `open_files` | open files by absolute path (all formats the viewer opens); referenced parts / meshes are found next to them; rejected paths are listed |
 | `manage_tab` | activate or close a tab (by name or `#index`) |
-| `get_model` | parts (name, URDF link, visibility, selection, triangles, bounding box), with a name filter |
+| `get_model` | parts (id, name, URDF link, visibility, selection, triangles, bounding box where the part is shown now), with a name filter |
+| `get_tree` | model tree: nodes with id, name, depth, parent; assemblies with their number of parts, single parts with their part id (`max_depth`, name `filter`) |
 | `get_joints` | URDF joints: type, value (deg / mm), URDF limits, usable range, home value, parent / child link, axis, mimic |
 | `set_joints` | set several joints at once (`{"index_mcp": 45}`), `reset` to the start pose, `ignore_limits`; values outside the range are clamped and reported; mimic joints follow their master |
 | `set_view` | iso / front / back / left / right / top / bottom / fit, optionally fitted to some parts |
 | `set_visibility` / `select_parts` | show, hide, show only, show all; select (an empty list clears) |
 | `set_section` | section plane normal to x / y / z at a position in mm (flip, caps), or off |
+| `get_explode_plan` | the exploded-view plan: steps (part ids, direction, distance, start, duration), its time, whether it is shown exploded |
+| `set_explode_plan` | replace the plan: steps by part ids and / or tree node ids, `axis` or `direction`, `distance_mm`, `start_s` (default: after the steps before), `duration_s` (default 1); checked as a whole (nothing changes on an error); `show` exploded (default) / assembled / keep |
+| `set_explode_time` | show the plan at `time_s`, or `at` start / end (refused while a section is on) |
 | `screenshot` | PNG of the 3D view as it is shown (longest side up to 4096 px) |
 
-The tools that work on one tab (`get_model`, `get_joints`, `set_joints`, `set_view`, `set_visibility`, `select_parts`, `set_section`, `screenshot`) take an optional `tab` (name or `#index`, default: the active tab); `manage_tab` requires it. Arguments are checked against each tool's schema (unknown or misspelt arguments are refused). Cancelling `open_files` closes the tabs it opened, even while they are still loading; changes made by other tools (joints, visibility, section, view) take effect immediately and stay.
+The tools that work on one tab (`get_model`, `get_tree`, the exploded-view tools, `get_joints`, `set_joints`, `set_view`, `set_visibility`, `select_parts`, `set_section`, `screenshot`) take an optional `tab` (name or `#index`, default: the active tab); `manage_tab` requires it. Arguments are checked against each tool's schema (unknown or misspelt arguments are refused). Cancelling `open_files` closes the tabs it opened, even while they are still loading; changes made by other tools (joints, visibility, section, view) take effect immediately and stay.
 
 ### How it works / security
 
@@ -170,6 +212,7 @@ npm run web          # build/web: static web version (what GitHub Pages serves)
 npm run webtest      # headless test of build/web served under /StepViewer/
 npm run mobiletest   # phone/tablet layouts and touch gestures (8 screen sizes, headless Edge)
 npm run placetest    # adding parts to an open tab and placing them (values, handle and body drags, reset, cancel)
+npm run explodetest  # exploded view: plan maths, pose by matrices, edges, picking, fit, locks, undo, playback, MCP commands
 npm run urdftest -- robot.urdf   # URDF: loading, forward kinematics vs. an independent computation, joint panel
 npm run mcptest -- robot.urdf    # MCP server over stdio driving a headless window (MCP_EXE=dist/StepViewer.exe: the exe)
 ```
