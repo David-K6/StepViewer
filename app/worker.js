@@ -3,8 +3,8 @@
 /* global occtimportjs */
 // When started from a blob (see main.js), the page hands over blob URLs of the scripts and the WASM it
 // prefetched, so new workers never depend on the local server still being reachable.
-const ASSETS = self.__svAssets || { occt: 'vendor/occt-import-js.js', sw: 'swfile.js', xt: 'xtfile.js', stl: 'stlfile.js', urdf: 'urdffile.js', wasm: null };
-importScripts(ASSETS.occt, ASSETS.sw, ASSETS.xt, ASSETS.stl, ASSETS.urdf); // urdffile.js reads STL meshes with stlfile.js
+const ASSETS = self.__svAssets || { occt: 'vendor/occt-import-js.js', sw: 'swfile.js', xt: 'xtfile.js', stl: 'stlfile.js', urdf: 'urdffile.js', split: 'stepsplit.js', wasm: null };
+importScripts(ASSETS.occt, ASSETS.sw, ASSETS.xt, ASSETS.stl, ASSETS.urdf, ASSETS.split); // urdffile.js reads STL meshes with stlfile.js
 
 let occtPromise = null;
 function getOcct() {
@@ -240,6 +240,34 @@ async function readOcct(name, bytes, quality) {
   return res;
 }
 
+const stripTree = (n) => ({ name: n.name || '', meshes: n.meshes || [], children: (n.children || []).map(stripTree) });
+/** OCCT gave products but not a single triangle: it ran out of its (2 GB) WASM memory while meshing */
+const isEmptyResult = (res) => res.meshes.length > 0 && !res.meshes.some((m) => m.index && m.index.array.length);
+
+// STEP files of this size are read in pieces right away; smaller ones only when the whole read comes back empty.
+// SPLIT_BUDGET = geometry bytes per piece (a 17 MB piece peaked at ~720 MB of WASM heap).
+const SPLIT_FIRST = 40e6, SPLIT_BUDGET = 16e6;
+/** read a STEP file in pieces (see stepsplit.js): one OCCT read per piece, trees merged.
+ *  -> { meshes, tree, split: { pieces, failed } }, or null when the file cannot be split */
+async function readStepSplit(id, name, bytes, quality) {
+  const sp = StepSplit.split(bytes, { budget: SPLIT_BUDGET });
+  if (!sp) return null;
+  const n = sp.pieces.length, trees = [], offsets = [], meshes = [];
+  let failed = 0;
+  for (let i = 0; i < n; i++) {
+    postMessage({ id, progress: `조각 ${i + 1}/${n}` });
+    let res = null;
+    try { res = await readOcct(name, sp.pieces[i], quality); } catch { occtPromise = null; }
+    sp.pieces[i] = null;
+    if (!res || isEmptyResult(res)) { failed++; if (!res) continue; }
+    trees.push(stripTree(res.root));
+    offsets.push(meshes.length);
+    for (const m of res.meshes) meshes.push(convertOcctMesh(m));
+  }
+  if (!trees.length) return null;
+  return { meshes, tree: StepSplit.mergeTrees(trees, offsets), split: { pieces: n, failed } };
+}
+
 onmessage = async (ev) => {
   if (ev.data.needReply) {
     const r = needs.get(ev.data.needReply);
@@ -247,7 +275,7 @@ onmessage = async (ev) => {
     if (r) r(ev.data.buffer || null);
     return;
   }
-  const { id, name, buffer, quality, noCache } = ev.data;
+  const { id, name, buffer, quality, noCache, splitFirst = SPLIT_FIRST } = ev.data; // splitFirst: tests
   const t0 = performance.now();
   try {
     const bytes = new Uint8Array(buffer);
@@ -301,14 +329,28 @@ onmessage = async (ev) => {
     }
     await getOcct();
     const tInit = performance.now();
-    const res = await readOcct(name, bytes, quality);
+    const isStep = formatOf(name) === 'step';
+    // big STEP files go straight to the split read: read whole, they would most likely run out of WASM memory
+    let out = isStep && bytes.length >= splitFirst ? await readStepSplit(id, name, bytes, quality) : null;
+    if (!out) {
+      let res = null, err = null;
+      try { res = await readOcct(name, bytes, quality); } catch (e) { err = e; }
+      if (isStep && (!res || isEmptyResult(res))) {
+        // out of memory while meshing (an empty result) or crashed: read it in pieces
+        res = null;
+        if (err) occtPromise = null; // a crashed WASM instance is not reused
+        out = await readStepSplit(id, name, bytes, quality);
+      }
+      if (!out) {
+        if (err) throw err;
+        out = { meshes: res.meshes.map(convertOcctMesh), tree: stripTree(res.root) };
+      }
+    }
+    const { meshes, tree, split } = out;
     const tParse = performance.now();
-    const meshes = res.meshes.map(convertOcctMesh);
     const transfer = finish(meshes);
-    const stripTree = (n) => ({ name: n.name || '', meshes: n.meshes || [], children: (n.children || []).map(stripTree) });
-    const tree = stripTree(res.root);
     const tEnd = performance.now();
-    postMessage({ id, ok: true, tree, meshes, timing: { init: tInit - t0, parse: tParse - tInit, post: tEnd - tParse } }, transfer);
+    postMessage({ id, ok: true, tree, meshes, split, timing: { init: tInit - t0, parse: tParse - tInit, post: tEnd - tParse } }, transfer);
   } catch (e) {
     postMessage({ id, ok: false, error: (e && e.message) || String(e) });
   }
