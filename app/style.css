@@ -101,6 +101,25 @@ input[type=range] { accent-color: var(--acc); }
 .jrow input[type=number] { width: 62px; }
 .jrow .junit { color: var(--muted); font-size: 12px; }
 .jrow.mimic .jname { color: var(--muted); font-style: italic; }
+/* exploded view: bottom left (the joint / placement panels are at the top left) */
+#explodePanel { top: auto; bottom: 8px; right: auto; left: 104px; width: 400px; max-height: calc(60% - var(--tb-bottom, 50px)); display: flex; flex-direction: column; }
+.ex-play { display: grid; grid-template-columns: auto auto auto minmax(0, 1fr) auto; gap: 6px; align-items: center; padding: 0 8px 6px; }
+.ex-play input[type=range] { width: 100%; min-width: 0; }
+#exTimeVal { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.exlist { overflow: auto; padding: 0 8px; min-height: 0; }
+.exrow { padding: 4px; border-radius: 4px; border-top: 1px solid #ffffff10; }
+.exrow:hover { background: #ffffff0d; }
+.exrow .ex1 { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; gap: 6px; align-items: center; }
+.exrow .exn { color: var(--muted); font-size: 12px; text-align: right; }
+.exrow .exname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; font-size: 12px; }
+.exrow .exname:hover { color: #9cc7ff; }
+.exrow .ex2 { display: grid; grid-template-columns: 74px repeat(3, minmax(0, 1fr)); gap: 6px; align-items: center; padding: 4px 0 0 26px; }
+.exrow .ex2 label, .exrow .ex3 label { display: flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); min-width: 0; white-space: nowrap; }
+.exrow .ex2 input, .exrow .ex3 input { width: 100%; min-width: 0; }
+.exrow .ex3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 4px 0 0 26px; }
+.exrow .ex3.hidden { display: none; }
+.exrow .row-btns .btn { padding: 1px 5px; }
+.exrow.active .exn { color: #ffd166; font-weight: 700; }
 .sec-row { display: grid; grid-template-columns: 46px 1fr 72px 28px; gap: 6px; align-items: center; padding: 3px 8px; }
 .sec-row[data-axis=c] { grid-template-columns: 46px 1fr 72px 28px; }
 .sec-row input[type=number] { width: 72px; }
@@ -266,6 +285,8 @@ body { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
   #sectionPanel .sec-flip { height: 34px; }
   #measurePanel, #entityPanel { top: auto; left: 6px; right: 6px; width: auto; bottom: calc(var(--bar-h) + 6px); max-height: 34%; }
   #jointPanel { left: 6px; right: 6px; width: auto; max-height: 46%; }
+  #explodePanel { top: auto; left: 6px; right: 6px; width: auto; bottom: calc(var(--bar-h) + 6px); max-height: 40%; }
+  .exrow .ex2 input, .exrow .ex3 input, .exrow select { font-size: 16px; }
   #placePanel, #jointPanel:not(.hidden) ~ #placePanel { left: 6px; right: 6px; width: auto; }
   .pgrid input { font-size: 16px; }
   .jrow { grid-template-columns: minmax(0, 1fr) minmax(90px, 1.3fr) 64px 18px; padding: 4px; }

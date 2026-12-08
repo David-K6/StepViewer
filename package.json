@@ -17,7 +17,8 @@
     "stltest": "node scripts/stltest.js",
     "urdftest": "node scripts/urdftest.js",
     "mcptest": "node scripts/mcptest.js",
-    "placetest": "node scripts/placetest.js"
+    "placetest": "node scripts/placetest.js",
+    "explodetest": "node scripts/explodetest.js"
   },
   "keywords": [],
   "author": "",

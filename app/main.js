@@ -256,10 +256,13 @@ function activateTab(tab, force = false) {
   if (camAnim) { camAnim.step(Infinity); camAnim = null; }
   if (active) {
     cancelPending();
+    stopExplode(active); // playback is for the tab on screen
     if (active.robot) showJointAxis(active, null);
     active.overlay.traverse((o) => { if (o.isCSS2DObject) o.element.style.display = 'none'; });
   }
   active = tab;
+  // the tool is global: one picked in another tab may not work on this one while it is exploded
+  if (tab && exploded(tab) && mode !== 'select') setMode('select');
   if (tab) {
     controls.object = tab.camera;
     controls.target = tab.target;
@@ -275,6 +278,7 @@ function activateTab(tab, force = false) {
   syncToolbar();
   syncSectionUI();
   syncJointUI();
+  syncExplodeUI();
   renderMeasureList();
   renderEntityPanel(tab);
   updateStatus();
@@ -524,7 +528,7 @@ async function loadBuffer(name, getBuffer, size, resolveFile = null) {
     if (active === tab) {
       controls.enabled = true;
       $('loading').classList.add('hidden');
-      renderTree(); updateStatus(); syncSectionUI(); updateProps(); syncJointUI(true);
+      renderTree(); updateStatus(); syncSectionUI(); updateProps(); syncJointUI(true); syncExplodeUI();
     }
     renderTabs();
     scheduleBvhBuild(tab);
@@ -824,6 +828,7 @@ function modelBoxChanged(tab) {
     applySection(tab, true);
     if (active === tab) syncSectionUI();
   }
+  if (tab.explode && tab.explode.steps.length) applyExplode(tab); // the exploded box follows (joints, placements)
 }
 function partsMoved(tab, moved) {
   const ms = new Set(moved);
@@ -1039,9 +1044,10 @@ function refreshParts(tab, list = tab.parts) {
   for (const p of list) applyPart(tab, p);
   updateGhostState(tab);
   if (tab.caps.length || (tab.section && tab.section.showPlanes && tab.clipPlanes.length)) applySection(tab);
-  // measurements on parts that are all hidden are hidden with them
+  // measurements on parts that are all hidden are hidden with them, and all of them while the model is exploded
+  // (they are where the parts are assembled)
   for (const m of tab.measures || []) {
-    const v = !m.parts || !m.parts.size || [...m.parts].some((q) => q.visible && q.mesh.visible);
+    const v = !exploded(tab) && (!m.parts || !m.parts.size || [...m.parts].some((q) => q.visible && q.mesh.visible));
     m.group.visible = v;
     m.group.traverse((o) => { if (o.isCSS2DObject) o.visible = v; });
   }
@@ -1056,15 +1062,19 @@ function rebuildEdges(tab) {
   tab.edgeSlots = new Map(); // part -> where its edges sit in the merged buffers (moved robot links update in place)
   tab.edgeDirty = false;
   if (!tab.showEdges) return;
-  // one merged draw call per opacity bin (bin 10 = opaque)
-  const groups = Array.from({ length: 11 }, () => []);
+  // one merged draw call per opacity bin (bin 10 = opaque) and per set of exploded-view steps that move the parts
+  // (those edges follow their parts by the object's matrix, see explodeEdgeMatrices)
+  const sig = tab.explode && tab.explode.steps.length ? EX.stepsOfParts(tab.explode.steps) : null;
+  const byKey = new Map();
   for (const p of tab.parts) {
     if (!p.mesh.visible || !p.edges.length) continue;
-    const o = effOpacity(tab, p);
-    groups[o >= 0.999 ? 10 : Math.min(9, Math.round(o * 10))].push(p);
+    const o = effOpacity(tab, p), st = sig && sig.get(p);
+    const gi = o >= 0.999 ? 10 : Math.min(9, Math.round(o * 10)), key = st ? `${gi}|${st.join(',')}` : String(gi);
+    let g = byKey.get(key);
+    if (!g) byKey.set(key, (g = { gi, steps: st || null, list: [] }));
+    g.list.push(p);
   }
-  groups.forEach((list, gi) => {
-    if (!list.length) return;
+  for (const { gi, steps, list } of byKey.values()) {
     let total = 0;
     for (const p of list) total += p.edges.length;
     const arr = new Float32Array(total);
@@ -1079,9 +1089,11 @@ function rebuildEdges(tab) {
     ls.matrixAutoUpdate = false;
     ls.frustumCulled = false;
     ls.raycast = () => {};
+    ls.userData.exSteps = steps;
     tab.scene.add(ls);
     tab.edgeObjs.push(ls);
-  });
+  }
+  if (sig) explodeEdgeMatrices(tab);
 }
 /** moved parts' CAD edges -> their slots in the merged buffers (only those ranges are uploaded again) */
 function updatePartEdges(tab, parts) {
@@ -1108,7 +1120,7 @@ function syncCameraAspect(tab) {
 }
 
 /** size of the model as it is now (parts can be moved far from where the tab's scale tab.diag was taken) */
-const reachOf = (tab) => Math.max(tab.diag, tab.box.isEmpty() ? 0 : tab.box.getSize(_vReach).length());
+const reachOf = (tab) => { const b = modelBox(tab); return Math.max(tab.diag, b.isEmpty() ? 0 : b.getSize(_vReach).length()); };
 const _vReach = new THREE.Vector3();
 const _vCam = new THREE.Vector3(), _vCam2 = new THREE.Vector3(), _vCam3 = new THREE.Vector3();
 /** draw something that ignores depth (origin marker, placement handles) with a clip range that cannot cut it */
@@ -1144,9 +1156,11 @@ function fitOrthoDepth(tab, cam) {
     }
     content(lo, hi);
   };
+  const exOffs = exploded(tab) ? tab.explode.offs : null;
   for (const p of tab.parts) {
     if (!p.visible || !p.mesh.visible || p.box.isEmpty()) continue; // hidden parts are neither drawn nor picked
-    points(keptMeshPoints(tab, p.mesh.geometry, null, p)); // what the sections leave of its triangles
+    // what the sections leave of its triangles (exploded: where it is drawn; no sections then)
+    points(keptMeshPoints(tab, p.mesh.geometry, exOffs && exOffs.has(p) ? p.mesh.matrixWorld : null, p));
   }
   // what the overlay draws: measurements and their labels, picked-entity highlights, joint axes, section planes
   tab.overlay.updateMatrixWorld(); // transforms changed since the last frame (a joint arrow just placed)
@@ -1232,7 +1246,7 @@ function viewCam(tab) {
 function updateClipRange(tab) {
   const cam = tab.camera;
   const d = cam.position.distanceTo(tab.target);
-  const toCenter = cam.position.distanceTo(tab.box.getCenter(_v1));
+  const toCenter = cam.position.distanceTo(modelBox(tab).getCenter(_v1));
   const reach = reachOf(tab);
   if (cam.isPerspectiveCamera) {
     cam.near = Math.max(d * 0.01, tab.diag * 1e-6, (toCenter - reach) * 0.9, 1e-4);
@@ -1304,8 +1318,8 @@ function animateCamera(tab, toPos, toTarget, toZoom, ms = 280, toUp = null) {
 
 function visibleBox(tab, list) {
   const b = new THREE.Box3();
-  for (const p of list) if (p.mesh.visible) b.union(p.box);
-  if (b.isEmpty()) b.copy(tab.box);
+  for (const p of list) if (p.mesh.visible) b.union(shownBox(tab, p)); // exploded: where the parts are drawn
+  if (b.isEmpty()) b.copy(modelBox(tab));
   return b;
 }
 
@@ -1526,10 +1540,11 @@ function pick(ev) {
   setRayFromEvent(ev);
   const cands = [];
   const ray = raycaster.ray;
+  const ex = exploded(tab); // the meshes are drawn moved by their matrices (the rays follow them)
   for (const p of tab.parts) {
     if (!capVisiblePart(tab, p)) continue;
     const s = p.mesh.geometry.boundingSphere;
-    if (!ray.intersectsSphere(s)) continue;
+    if (!ray.intersectsSphere(ex ? _pickSphere.copy(s).applyMatrix4(p.mesh.matrixWorld) : s)) continue;
     ensureBvh(p);
     cands.push(p.mesh);
   }
@@ -1570,6 +1585,7 @@ function pick(ev) {
   }
   return surf;
 }
+const _pickSphere = new THREE.Sphere();
 // Robust point-in-solid test: crossing parity along 3 fixed, "irrational" directions, majority vote.
 // Rays from the query point (instead of the camera ray) avoid degenerate grazing of edges/vertices.
 const IN_DIRS = [new THREE.Vector3(0.5773, 0.5774, 0.5775), new THREE.Vector3(-0.8017, 0.2673, 0.5345), new THREE.Vector3(0.1543, -0.9258, 0.3442)].map((v) => v.normalize());
@@ -1873,11 +1889,12 @@ const HINTS = {
 };
 
 function setMode(m) {
+  if (m !== 'select' && explodeLocked(active, m === 'move' ? '부품 이동' : '측정 도구')) { syncModeButtons(); return; }
   if (placeReady && place.placing && m !== 'select') commitPlacing(); // another tool: put down where it is
   cancelPending();
   if (placeReady && down) { down = null; clearTimeout(longPressTimer); } // a press held across a tool change is no click
   mode = m;
-  document.querySelectorAll('#toolbar [data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === m));
+  syncModeButtons();
   const measuring = m !== 'select' && m !== 'move';
   viewportEl.classList.toggle('mode-measure', measuring);
   $('measurePanel').classList.toggle('hidden', !(measuring && m !== 'pickplane') && !(active && active.measures.length));
@@ -1890,6 +1907,8 @@ function setMode(m) {
   syncPlaceUI();
   requestRender();
 }
+
+function syncModeButtons() { document.querySelectorAll('#toolbar [data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode)); }
 
 function cancelPending() {
   const tab = active;
@@ -3002,12 +3021,14 @@ document.querySelectorAll('.sec-row').forEach((row) => {
   const st = () => active && active.section && active.section[ax];
   row.querySelector('.sec-on').onchange = (e) => {
     if (!st()) return;
+    if (e.target.checked && explodeLocked(active, '단면 보기')) { syncSectionUI(); return; }
     st().on = e.target.checked;
     if (st().on && ax !== 'c') st().flip = autoFlip(active, ax);
     applySection(active); syncSectionUI();
   };
   row.querySelector('.sec-pos').oninput = (e) => {
     if (!st()) return;
+    if (explodeLocked(active, '단면 보기')) { syncSectionUI(); return; }
     const [lo, hi] = axisRange(active, ax);
     st().pos = lo + (hi - lo) * (Number(e.target.value) / 1000);
     if (!st().on && ax !== 'c') st().flip = autoFlip(active, ax);
@@ -3015,7 +3036,7 @@ document.querySelectorAll('.sec-row').forEach((row) => {
     applySection(active); syncSectionUI();
   };
   const num = row.querySelector('.sec-num');
-  if (num) num.onchange = (e) => { if (!st()) return; const v = Number(e.target.value); if (Number.isFinite(v)) { st().pos = v; st().on = true; applySection(active); syncSectionUI(); } };
+  if (num) num.onchange = (e) => { if (!st()) return; if (explodeLocked(active, '단면 보기')) { syncSectionUI(); return; } const v = Number(e.target.value); if (Number.isFinite(v)) { st().pos = v; st().on = true; applySection(active); syncSectionUI(); } };
   row.querySelector('.sec-flip').onclick = () => { if (!st()) return; st().flip = !st().flip; applySection(active); syncSectionUI(); };
 });
 $('btnPickPlane').onclick = () => { if (active && !active.loading) setMode('pickplane'); };
@@ -3202,6 +3223,7 @@ function openContextMenu(x, y, onTarget = true, point = null) {
   ctxMenu.querySelector('[data-act="hideOthers"]').disabled = !sel || tab.parts.every((p) => tab.selection.has(p) || !p.visible);
   ctxMenu.querySelector('[data-act="showAll"]').disabled = tab.parts.every((p) => p.visible);
   ctxMenu.querySelector('[data-act="pivot"]').disabled = !onTarget || !ctxPoint;
+  ctxMenu.querySelector('[data-act="place"]').disabled = ctxMenu.querySelector('[data-act="addPart"]').disabled = exploded(tab);
   const face = actionFace(tab);
   ctxMenu.querySelector('[data-act="normalView"]').disabled = !face;
   ctxMenu.querySelector('[data-act="exportDxf"]').disabled = !face || !describeEntity(tab, face).normal;
@@ -3585,7 +3607,8 @@ function processHover() {
       setEntityHover(tab, null);
     } else {
       canvas.style.cursor = sectionHandleAt(e, hit) ? 'move' : '';
-      setEntityHover(tab, hit && tab.selection.has(hit.part) ? entityFromHit(tab, hit, e) : null);
+      // faces / edges / points are read from the assembled geometry: none while exploded
+      setEntityHover(tab, hit && !exploded(tab) && tab.selection.has(hit.part) ? entityFromHit(tab, hit, e) : null);
     }
   } else {
     setEntityHover(tab, null);
@@ -3611,7 +3634,7 @@ function onRightClick(e) {
   if (tab.pending) { cancelPending(); return; } // right click also aborts an unfinished measurement
   const hit = pick(e);
   if (hit && !tab.selection.has(hit.part)) { selectParts([hit.part]); revealPart(tab, hit.part); }
-  else if (hit && !hit.cap && mode === 'select' && !actionFace(tab)) {
+  else if (hit && !hit.cap && mode === 'select' && !exploded(tab) && !actionFace(tab)) {
     const f = brepFaceOf(hit.part, hit.tri);
     if (f >= 0) clickEntity(tab, { kind: 'face', part: hit.part, f, point: hit.point.clone(), viewNormal: hit.normal.clone(), key: `${hit.part.id}:f:${f}` });
   }
@@ -3621,9 +3644,10 @@ function onRightClick(e) {
 function onClick(e) {
   const tab = active;
   if (!tab || tab.loading) return;
+  if (mode !== 'select' && exploded(tab)) { setMode('select'); return; } // (never reached through the UI: guarded at the source)
   let hit = pick(e);
   if (mode === 'select' || mode === 'move') {
-    if (mode === 'select' && hit && !hit.cap && tab.selection.has(hit.part) && !(e.ctrlKey || e.metaKey)) {
+    if (mode === 'select' && hit && !hit.cap && !exploded(tab) && tab.selection.has(hit.part) && !(e.ctrlKey || e.metaKey)) {
       const ent = entityFromHit(tab, hit, e);
       if (ent) { clickEntity(tab, ent); setEntityHover(tab, null); return; }
     }
@@ -3660,6 +3684,7 @@ function onClick(e) {
 async function importBuffer(tab, name, getBuffer, size, resolveFile = null, batch = null) {
   if (!tab || tab.closed || tab.loading) return null;
   if (isUrdf(name)) { toast(`${name}: URDF 로봇은 부품으로 추가할 수 없습니다. 새 탭으로 여세요.`, true); return null; }
+  if (explodeLocked(tab, '부품 추가')) return null;
   const job = { cancelled: false, abortLoad: null }; // getBuffer may hang its download's abort on it
   tab.imports++;
   tab.importJobs.add(job);
@@ -3684,6 +3709,7 @@ async function importBuffer(tab, name, getBuffer, size, resolveFile = null, batc
 /** parsed result -> parts of tab (at the coordinates of their file), selected, in the move mode */
 function addImported(tab, name, result, batch = null) {
   if (result.robot) { toast(`${name}: URDF 로봇은 부품으로 추가할 수 없습니다. 새 탭으로 여세요.`, true); return null; }
+  if (explodeLocked(tab, '부품 추가')) return null; // exploded while the file was read
   if (!result.meshes.length) { toast(`${name}: 추가할 형상이 없습니다.`, true); return null; }
   // one undo step for everything added in one go (taken before the first of its files)
   let before = batch && batch.undoSnap;
@@ -3799,6 +3825,8 @@ function undoState(tab) {
     root: tab.rootNode ? { children: tab.rootNode.children.slice(), partList: tab.rootNode.partList.slice() } : null,
     measures: tab.measures.slice(),
     joints: R ? { free: R.free, v: R.joints.map((j) => j.value) } : null,
+    // the exploded-view plan (not its time: playing and scrubbing are not undone)
+    explode: tab.explode ? tab.explode.steps.map((s) => ({ ...s, parts: s.parts.slice(), dir: s.dir.slice(), vec: (s.vec || s.dir).slice() })) : [],
   };
 }
 function pushUndo(tab, st) {
@@ -3858,12 +3886,19 @@ function applyUndoState(tab, st) {
     tab.measures = st.measures.slice();
     for (const p of [...tab.selection]) if (!after.has(p)) tab.selection.delete(p);
     if (tab.entities && tab.entities.some((x) => !after.has(x.part))) setEntities(tab, tab.entities.filter((x) => after.has(x.part)));
-    if (moved.length) partsMoved(tab, moved); else modelBoxChanged(tab);
+    if (st.explode.length || (tab.explode && tab.explode.steps.length)) {
+      const ex = exState(tab);
+      ex.steps = st.explode.map((s) => ({ ...s, parts: s.parts.slice(), dir: s.dir.slice(), vec: (s.vec || s.dir).slice() }));
+      ex.playing = 0;
+      ex.rev = (ex.rev || 0) + 1; // (see explodePlanChanged)
+    }
+    if (moved.length) partsMoved(tab, moved); else modelBoxChanged(tab); // (applies the plan's pose again)
+    if (tab.explode) applyExplode(tab);
     tab.edgeDirty = true;
     refreshParts(tab);
     place.key = ''; place.entered = null;
     if (active === tab) {
-      renderTree(); updateStatus(); renderMeasureList(); updateProps(); syncPlaceUI();
+      renderTree(); updateStatus(); renderMeasureList(); updateProps(); syncPlaceUI(); renderExplodePanel();
       if (tab.robot) { renderJointPanel(); syncJointValues(); }
     }
   } finally { tab.undoBusy = false; }
@@ -4252,8 +4287,8 @@ const placeInputs = [...document.querySelectorAll('#placeBody input[data-k]')];
 function syncPlaceUI() {
   if (!placeReady) return; // called while the module is still starting
   const tab = active;
-  $('btnAddPart').disabled = $('btnAddPart2').disabled = !tab || tab.loading;
-  const on = mode === 'move' && !!tab && !tab.loading;
+  $('btnAddPart').disabled = $('btnAddPart2').disabled = !tab || tab.loading || exploded(tab);
+  const on = mode === 'move' && !!tab && !tab.loading && !exploded(tab);
   const shown = (p) => p.visible && p.mesh.visible; // hidden or fully transparent parts get no handles
   const list = on ? [...tab.selection].filter((p) => movable(p) && shown(p)) : [];
   // a part pressed (not yet dragged) that is hidden meanwhile: the press is over
@@ -4453,6 +4488,345 @@ function endBodyDrag(e, cancelled = false) {
 }
 placeReady = true;
 
+// ---------------------------------------------------------------- exploded view (분해도)
+// A plan (tab.explode.steps, see explode.js) moves rigid groups of parts in straight lines over time. Its pose is
+// shown by object matrices only - each part's mesh and the merged CAD edges of the parts that move together. The
+// geometry, the placements (p.T), the parts' boxes and BVHs stay as assembled, so the plan never changes the model.
+// Everything that reads the geometry itself (measuring, faces / edges / points, sections, placing and adding parts)
+// is off while the model is exploded (any part away from its place): ⏮ puts it back together.
+// (declarations that code above may reach while the module starts: functions and var, no temporal dead zone)
+var EX = window.Explode; // eslint-disable-line no-var
+function exState(tab) { return tab.explode || (tab.explode = { steps: [], t: 0, playing: 0, lastNow: 0, exploded: false, offs: new Map(), so: [], box: new THREE.Box3() }); }
+function exploded(tab) { return !!(tab && tab.explode && tab.explode.exploded); }
+/** the box of what is drawn: as assembled, or where the parts are while exploded */
+function modelBox(tab) { return exploded(tab) ? tab.explode.box : tab.box; }
+var _exV = new THREE.Vector3(), _exB = new THREE.Box3(); // eslint-disable-line no-var
+/** a part's box where it is drawn now */
+function shownBox(tab, p, out = _exB) {
+  const o = exploded(tab) && tab.explode.offs.get(p);
+  return o ? out.copy(p.box).translate(_exV.set(o[0], o[1], o[2])) : out.copy(p.box);
+}
+/** why the model cannot be exploded now ('' when it can) */
+function explodeBlock(tab) {
+  if (!tab || tab.loading) return '아직 불러오는 중입니다.';
+  if (tab.clipPlanes.length) return '단면 보기를 끈 뒤 분해도를 펼칠 수 있습니다.';
+  return '';
+}
+/** while exploded: tools that read the geometry say so and do nothing (true = blocked) */
+function explodeLocked(tab = active, what = '이 기능') {
+  if (!exploded(tab)) return false;
+  toast(`분해된 동안에는 ${what}을(를) 쓸 수 없습니다. 분해도 패널의 ⏮(조립 상태)로 되돌린 뒤 사용하세요.`);
+  return true;
+}
+/** the pose of the plan at tab.explode.t -> mesh and edge matrices, the drawn box, the locked state */
+function applyExplode(tab) {
+  const ex = exState(tab);
+  const total = EX.duration(ex.steps);
+  ex.t = Math.min(Math.max(ex.t, 0), total);
+  let offs = EX.offsets(ex.steps, ex.t), any = false;
+  for (const p of tab.parts) { const o = offs.get(p); if (o && (o[0] || o[1] || o[2])) { any = true; break; } }
+  if (any && !ex.exploded) {
+    const why = explodeBlock(tab);
+    if (why) { // a section is on (or the tab is loading): stays assembled
+      ex.t = 0; ex.playing = 0; offs = EX.offsets(ex.steps, 0); any = false;
+      if (active === tab) toast(why, true);
+    } else if (placeReady) {
+      if (place.placing && place.placing.tab === tab) commitPlacing();
+      if (place.tab === tab || active === tab) endDrags();
+    }
+  }
+  ex.offs = offs;
+  ex.so = EX.stepOffsets(ex.steps, ex.t);
+  ex.box.makeEmpty();
+  for (const p of tab.parts) {
+    const o = offs.get(p), m = p.mesh.matrix;
+    if (o && (o[0] || o[1] || o[2])) { m.makeTranslation(o[0], o[1], o[2]); ex.box.union(_exB.copy(p.box).translate(_exV.set(o[0], o[1], o[2]))); }
+    else { m.identity(); ex.box.union(p.box); }
+    p.mesh.matrixWorldNeedsUpdate = true;
+  }
+  tab.model.updateMatrixWorld(); // picking right away (before the next frame) sees the new pose
+  explodeEdgeMatrices(tab);
+  const was = ex.exploded;
+  ex.exploded = any;
+  if (any !== was) explodedChanged(tab);
+  if (active === tab) syncExplodeTime();
+  requestRender();
+}
+/** the merged CAD edges of the parts that move together follow them (see rebuildEdges) */
+function explodeEdgeMatrices(tab) {
+  const so = tab.explode ? tab.explode.so : [];
+  for (const e of tab.edgeObjs) {
+    const ss = e.userData.exSteps;
+    if (!ss || !so.length) e.matrix.identity();
+    else {
+      let x = 0, y = 0, z = 0;
+      for (const i of ss) { const d = so[i]; if (d) { x += d[0]; y += d[1]; z += d[2]; } }
+      e.matrix.makeTranslation(x, y, z);
+    }
+    e.matrixWorldNeedsUpdate = true;
+    e.updateMatrixWorld(); // now, not at the next frame (in the scene itself: its world matrix is its own)
+  }
+}
+/** entering / leaving the exploded state: what is drawn where the parts are assembled goes / comes back */
+function explodedChanged(tab) {
+  if (tab.explode.exploded) {
+    if (active === tab) { cancelPending(); if (mode !== 'select') setMode('select'); }
+    if (tab.entities && tab.entities.length) setEntities(tab, []);
+    if (tab.entHoverGroup) setEntityHover(tab, null);
+  }
+  refreshParts(tab); // measurements are hidden while exploded (refreshParts), edges rebuilt
+  if (active === tab) { syncPlaceUI(); renderExplodePanel(); }
+}
+/** go to time t of the plan (clamped). false when the model may not be exploded now (the reason is shown) */
+function setExplodeTime(tab, t) {
+  const ex = exState(tab);
+  if (!Number.isFinite(t)) return false;
+  ex.t = t;
+  applyExplode(tab);
+  return !(t > 0 && ex.t === 0 && EX.duration(ex.steps) > 0 && explodeBlock(tab));
+}
+/** the plan changed (steps added, edited, removed, undone): edges regrouped, pose and panel again */
+function explodePlanChanged(tab) {
+  const ex = exState(tab);
+  ex.rev = (ex.rev || 0) + 1; // values being typed in the panel against the old plan are dropped
+  tab.edgeDirty = true;
+  applyExplode(tab);
+  if (active === tab) renderExplodePanel();
+}
+function stopExplode(tab) { if (tab && tab.explode && tab.explode.playing) { tab.explode.playing = 0; if (active === tab) syncExplodeTime(); } }
+function stepExplodePlay(tab, now) {
+  const ex = tab.explode;
+  const dt = Math.min(Math.max((now - ex.lastNow) / 1000, 0), 0.1); // a stalled frame does not jump
+  ex.lastNow = now;
+  const total = EX.duration(ex.steps);
+  let t = ex.t + ex.playing * dt, done = false;
+  if (ex.playing > 0 && t >= total) { t = total; done = true; } else if (ex.playing < 0 && t <= 0) { t = 0; done = true; }
+  if (!setExplodeTime(tab, t) || done) ex.playing = 0;
+  if (active === tab) syncExplodeTime();
+}
+function playExplode(tab) {
+  const ex = exState(tab);
+  if (ex.playing) { stopExplode(tab); return; }
+  const total = EX.duration(ex.steps);
+  if (!total) { toast('먼저 단계를 추가하세요: 부품을 선택하고 ＋ 선택 부품.'); return; }
+  if (ex.t >= total - 1e-9) ex.t = 0; // at the end: from the start again
+  const why = explodeBlock(tab);
+  if (why) { toast(why, true); return; }
+  ex.playing = 1;
+  ex.lastNow = performance.now();
+  syncExplodeTime();
+  requestRender();
+}
+/** a name for a group: the model-tree nodes it is made of ("board", "chip ×3", "base, cap"), else the first part's
+ *  name and how many more */
+function explodeGroupName(tab, list) {
+  const set = new Set(list);
+  // the top-most nodes whose parts all belong to the group (live tree only)
+  const cover = [];
+  (function walk(n) {
+    if (n.partList.length && n.partList.every((p) => set.has(p))) { cover.push(n); return; }
+    for (const c of n.children) walk(c);
+  })(tab.rootNode);
+  let covered = 0;
+  for (const n of cover) covered += n.partList.length;
+  if (cover.length === 1 && cover[0] === tab.rootNode) return tab.rootNode.name;
+  if (cover.length && covered >= set.size) {
+    const count = new Map();
+    for (const n of cover) count.set(n.name, (count.get(n.name) || 0) + 1);
+    if (count.size <= 3) return [...count].map(([k, c]) => (c > 1 ? `${k} ×${c}` : k)).join(', ');
+  }
+  return list.length === 1 ? list[0].name : `${list[0].name} 외 ${list.length - 1}개`;
+}
+const niceMm = (v) => (v >= 10 ? Math.round(v) : Math.round(v * 10) / 10);
+/** the selected parts become one step: up (+Z) by their height and a bit, after the steps there are */
+function addExplodeStep(tab) {
+  if (!tab || tab.loading) return null;
+  const list = [...tab.selection].filter((p) => tab.parts.includes(p));
+  if (!list.length) { toast('먼저 움직일 부품을 선택하세요 (트리에서 조립품을 고르면 통째로).'); return null; }
+  const ex = exState(tab);
+  const b = new THREE.Box3();
+  for (const p of list) b.union(p.box);
+  const dist = niceMm(b.getSize(_exV).z + tab.diag * 0.15) || 10;
+  record(tab);
+  const step = EX.checkStep({ parts: list, dir: '+z', dist, name: explodeGroupName(tab, list) }, EX.duration(ex.steps));
+  ex.steps.push(step);
+  explodePlanChanged(tab);
+  setExplodeTime(tab, step.start + step.dur); // show where it goes (stays assembled when a section is on)
+  return step;
+}
+const liveParts = (tab, step) => step.parts.filter((p) => tab.parts.includes(p));
+
+// ---- the panel
+var explodeOpen = false, exScrub = false; // eslint-disable-line no-var
+function toggleExplodePanel(force) {
+  explodeOpen = force ?? !explodeOpen;
+  if (explodeOpen && COMPACT.matches) { // phones: one sheet
+    toggleSectionPanel(false);
+    if (active?.robot?.panelOpen) toggleJointPanel(false);
+  }
+  syncExplodeUI();
+}
+function syncExplodeUI() {
+  const tab = active, ok = !!tab && !tab.loading;
+  $('btnExplode').classList.toggle('active', explodeOpen);
+  $('explodePanel').classList.toggle('hidden', !explodeOpen || !ok);
+  if (explodeOpen && ok) renderExplodePanel();
+}
+var EX_DIRS = [['+x', '+X'], // eslint-disable-line no-var
+  ['-x', '−X'], ['+y', '+Y'], ['-y', '−Y'], ['+z', '+Z'], ['-z', '−Z'], ['custom', '사용자']];
+function renderExplodePanel() {
+  const tab = active;
+  if (!explodeOpen || !tab || tab.loading) return;
+  const ex = exState(tab), el = $('exList');
+  $('explodeTitle').textContent = `분해도 (${ex.steps.length}단계)`;
+  $('btnExClear').disabled = !ex.steps.length;
+  // the rows are made again only when their number changes; otherwise their values are filled in place, so a button
+  // pressed right after typing a value (the input's change comes first) is still there to be clicked
+  const rows = el.querySelectorAll('.exrow');
+  if (rows.length !== ex.steps.length || !ex.steps.length) {
+    el.innerHTML = '';
+    ex.steps.forEach((s, i) => {
+      const row = document.createElement('div');
+      row.className = 'exrow';
+      row.dataset.i = String(i);
+      row.innerHTML = `<div class="ex1"><span class="exn">${i + 1}</span>`
+        + '<span class="exname" title="이름 클릭: 이 단계의 부품 선택"></span>'
+        + '<div class="row-btns"><button class="btn sm" data-act="parts" title="이 단계의 부품을 지금 선택한 부품으로 바꾸기">⟳</button>'
+        + '<button class="btn sm" data-act="del" title="단계 지우기">✕</button></div></div>'
+        + `<div class="ex2"><select class="exdir" aria-label="방향">${EX_DIRS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select>`
+        + '<label title="이동 거리 (mm, 음수: 반대 방향)">거리<input type="number" step="1" data-k="dist"></label>'
+        + '<label title="시작 시각 (초)">시작<input type="number" step="0.1" min="0" data-k="start"></label>'
+        + `<label title="움직이는 시간 (초, ${EX.MIN_S} 이상)">길이<input type="number" step="0.1" min="${EX.MIN_S}" data-k="dur"></label></div>`
+        + '<div class="ex3 hidden" title="방향 벡터 (길이는 상관없음)"><label>X<input type="number" step="0.1" data-k="dx"></label>'
+        + '<label>Y<input type="number" step="0.1" data-k="dy"></label><label>Z<input type="number" step="0.1" data-k="dz"></label></div>';
+      el.appendChild(row);
+    });
+  }
+  el.querySelectorAll('.exrow').forEach((row, i) => fillExplodeRow(tab, row, ex.steps[i]));
+  if (!ex.steps.length) el.innerHTML = '<div class="hint">부품을 선택하고(트리에서 조립품을 고르면 통째로) ＋ 선택 부품으로 단계를 추가하세요. 단계마다 방향·거리(mm)·시작·길이(초)를 정합니다.</div>';
+  syncExplodeTime();
+}
+const exNum = (v) => String(Math.round(v * 1000) / 1000 || 0);
+/** what a value in the panel was typed against: the tab and its plan revision */
+const exRev = (tab) => `${tab.id}:${exState(tab).rev || 0}`;
+/** a step's values into its row ("사용자" stays chosen while its vector is being typed). What is shown is never read
+ *  back as data: only the boxes typed in (data-dirty) are, and only for the plan revision they were typed against.
+ *  A box being typed in keeps its text unless the plan changed from elsewhere meanwhile (undo, automation). */
+function fillExplodeRow(tab, row, s) {
+  const rev = exRev(tab);
+  row.querySelector('.exname').textContent = `${s.name || '부품'} · 부품 ${liveParts(tab, s).length}개`;
+  const ax = row.dataset.custom ? 'custom' : EX.axisName(s.dir) || 'custom';
+  row.querySelector('.exdir').value = ax;
+  row.querySelector('.ex3').classList.toggle('hidden', ax !== 'custom');
+  const v = s.vec || s.dir;
+  // distances and times to the µm / ms; the direction exactly as it is held (any length is a direction)
+  for (const [k, x] of [['dist', exNum(s.dist)], ['start', exNum(s.start)], ['dur', exNum(s.dur)], ['dx', String(v[0])], ['dy', String(v[1])], ['dz', String(v[2])]]) {
+    const inp = row.querySelector(`[data-k="${k}"]`);
+    if (inp === document.activeElement && inp.dataset.rev === rev) continue;
+    inp.value = x;
+    delete inp.dataset.dirty;
+    inp.dataset.rev = rev;
+  }
+}
+function syncExplodeTime() {
+  const tab = active;
+  if (!explodeOpen || !tab || !tab.explode) { if (explodeOpen && tab && !tab.loading) { $('exTimeVal').textContent = '0.0 / 0.0 s'; $('exTime').value = '0'; } return; }
+  const ex = tab.explode, total = EX.duration(ex.steps);
+  $('exTime').disabled = !total;
+  if (document.activeElement !== $('exTime') || !exScrub) $('exTime').value = String(total ? Math.round((ex.t / total) * 1000) : 0);
+  $('exTimeVal').textContent = `${fmt(ex.t, 1)} / ${fmt(total, 1)} s`;
+  $('btnExPlay').textContent = ex.playing ? '⏸' : '▶';
+  $('btnExPlay').disabled = $('btnExHome').disabled = $('btnExEnd').disabled = !total;
+  $('exList').querySelectorAll('.exrow').forEach((row) => {
+    const s = ex.steps[Number(row.dataset.i)];
+    const u = s ? EX.progress(s, ex.t) : 0;
+    row.classList.toggle('active', u > 0 && u < 1);
+  });
+  $('exHint').textContent = ex.exploded ? '분해된 동안에는 측정·이동·단면·부품 추가를 쓸 수 없습니다 (⏮: 조립 상태).'
+    : tab.clipPlanes.length && ex.steps.length ? '단면 보기를 끄면 분해도를 펼칠 수 있습니다.' : '';
+}
+$('btnExplode').onclick = () => toggleExplodePanel();
+$('btnExAdd').onclick = () => addExplodeStep(active);
+$('btnExClear').onclick = () => {
+  const tab = active;
+  if (!tab || !tab.explode || !tab.explode.steps.length) return;
+  record(tab);
+  stopExplode(tab);
+  tab.explode.steps = [];
+  explodePlanChanged(tab);
+};
+$('btnExPlay').onclick = () => active && playExplode(active);
+$('btnExHome').onclick = () => { if (active) { stopExplode(active); setExplodeTime(active, 0); } };
+$('btnExEnd').onclick = () => { if (active) { stopExplode(active); setExplodeTime(active, EX.duration(exState(active).steps)); } };
+$('exTime').addEventListener('pointerdown', () => { exScrub = true; });
+window.addEventListener('pointerup', () => { exScrub = false; });
+$('exTime').oninput = (e) => {
+  const tab = active;
+  if (!tab || !tab.explode) return;
+  stopExplode(tab);
+  setExplodeTime(tab, (Number(e.target.value) / 1000) * EX.duration(tab.explode.steps));
+};
+const exStepOf = (el) => { const row = el.closest && el.closest('.exrow'); const tab = active; return row && tab && tab.explode ? { tab, i: Number(row.dataset.i), s: tab.explode.steps[Number(row.dataset.i)], row } : null; };
+/** one step edited: checked as a whole (an invalid value is refused and shown as it was) */
+function editExplodeStep(r, patch) {
+  let next;
+  try { next = EX.checkStep({ ...r.s, dir: r.s.vec || r.s.dir, ...patch }, r.s.start, `${r.i + 1}단계`); } catch (err) { toast(err.message, true); renderExplodePanel(); return; }
+  record(r.tab);
+  r.tab.explode.steps[r.i] = next;
+  explodePlanChanged(r.tab);
+}
+$('exList').addEventListener('change', (e) => {
+  const r = exStepOf(e.target);
+  if (!r || !r.s) return;
+  if (e.target.classList.contains('exdir')) {
+    const v = e.target.value;
+    if (v === 'custom') { r.row.dataset.custom = '1'; r.row.querySelector('.ex3').classList.remove('hidden'); return; } // the numbers below decide
+    delete r.row.dataset.custom;
+    editExplodeStep(r, { dir: v });
+    return;
+  }
+  const k = e.target.dataset.k;
+  if (!k) return;
+  const rev = exRev(r.tab);
+  if (e.target.dataset.rev !== rev) { renderExplodePanel(); return; } // typed against a plan that has changed since
+  if (k === 'dx' || k === 'dy' || k === 'dz') {
+    // the vector as typed (all three boxes, not normalized one by one): the boxes typed in, the held vector for the
+    // others; one of no length waits for the next number
+    const held = r.s.vec || r.s.dir;
+    const d = ['dx', 'dy', 'dz'].map((q, i) => {
+      const inp = r.row.querySelector(`[data-k="${q}"]`);
+      return inp.dataset.dirty && inp.dataset.rev === rev ? Number(inp.value) : held[i];
+    });
+    if (!d.every(Number.isFinite)) { renderExplodePanel(); return; }
+    if (!Math.hypot(d[0], d[1], d[2])) { toast('방향 벡터의 길이가 0입니다. 다른 성분도 입력하세요.'); return; }
+    editExplodeStep(r, { dir: d });
+    return;
+  }
+  const raw = e.target.value.trim(), v = Number(raw);
+  if (raw === '' || !Number.isFinite(v)) { renderExplodePanel(); return; }
+  editExplodeStep(r, { [k]: v });
+});
+$('exList').addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') e.target.blur(); });
+$('exList').addEventListener('input', (e) => { if (e.target.dataset.k) e.target.dataset.dirty = '1'; });
+$('exList').addEventListener('click', (e) => {
+  const r = exStepOf(e.target);
+  if (!r || !r.s) return;
+  const b = e.target.closest('button');
+  if (e.target.classList.contains('exname')) {
+    const list = liveParts(r.tab, r.s);
+    selectParts(list);
+    if (list[0]) revealPart(r.tab, list[0]);
+  } else if (b && b.dataset.act === 'del') {
+    record(r.tab);
+    r.tab.explode.steps.splice(r.i, 1);
+    explodePlanChanged(r.tab);
+  } else if (b && b.dataset.act === 'parts') {
+    const list = [...r.tab.selection].filter((p) => r.tab.parts.includes(p));
+    if (!list.length) { toast('먼저 이 단계로 움직일 부품을 선택하세요.'); return; }
+    editExplodeStep(r, { parts: list, name: explodeGroupName(r.tab, list) });
+  }
+});
+
 // ---------------------------------------------------------------- keyboard
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('dxfDlg').classList.contains('hidden')) { e.preventDefault(); closeDxfDialog(); return; }
@@ -4502,6 +4876,7 @@ window.addEventListener('keydown', (e) => {
     case 'm': setMode(mode === 'move' ? 'select' : 'move'); break;
     case 'x': $('btnSection').click(); break;
     case 'j': if (!active.robot) return; toggleJointPanel(); break;
+    case 'b': toggleExplodePanel(); break;
     case 'e': $('btnEdges').click(); break;
     case 'o': $('btnOrigin').click(); break;
     case 'p': toggleProjection(); break;
@@ -4864,6 +5239,15 @@ function cmdParts(t, names) {
   if (unknown.length) throw new Error(`없는 부품/링크: ${unknown.join(', ')}`);
   return [...out];
 }
+function explodeOut(t) {
+  const ex = exState(t);
+  return { tab: t.name, time_s: r3(ex.t), duration_s: r3(EX.duration(ex.steps)), exploded: ex.exploded,
+    steps: ex.steps.map((s, i) => {
+      const live = liveParts(t, s), ax = EX.axisName(s.dir);
+      return { index: i, name: s.name, part_count: live.length, part_ids: live.map((p) => p.id), ...(ax ? { axis: ax } : { direction: s.dir.map((v) => Math.round(v * 1e6) / 1e6) }),
+        distance_mm: r3(s.dist), start_s: r3(s.start), duration_s: r3(s.dur) };
+    }) };
+}
 function jointOut(R, j) {
   const [lo, hi] = jointRange(R, j), d = (v) => r3(jointToDisp(j, v));
   return { name: j.name, type: j.type, unit: j.type === 'prismatic' ? 'mm' : 'deg', value: d(jointValue(j, R)),
@@ -4915,8 +5299,65 @@ async function runCommand(cmd, a, run = { cancelled: false, onCancel: [] }) {
       const list = t.parts.filter((p) => !f || p.name.toLowerCase().includes(f) || (p.link || '').toLowerCase().includes(f));
       const limit = Math.max(1, Math.min(Number(a.limit) || 200, 2000));
       return { ...tabSummary(t), matched: list.length, truncated: list.length > limit,
-        parts: list.slice(0, limit).map((p) => ({ name: p.name, link: p.link || undefined, visible: p.visible, selected: t.selection.has(p),
-          triangles: p.triCount, box_mm: boxOut(p.box) })) };
+        parts: list.slice(0, limit).map((p) => ({ id: p.id, name: p.name, link: p.link || undefined, visible: p.visible, selected: t.selection.has(p),
+          triangles: p.triCount, box_mm: boxOut(shownBox(t, p, new THREE.Box3())) })) };
+    }
+    case 'tree': {
+      const t = cmdTab(a.tab);
+      const maxDepth = Math.max(0, Math.min(Number.isInteger(a.max_depth) ? a.max_depth : 3, 64));
+      const f = a.filter ? String(a.filter).toLowerCase() : '';
+      const out = [];
+      let truncated = false;
+      const walk = (n, d, parent) => {
+        if (out.length >= 2000) { truncated = true; return; }
+        if (!f || n.name.toLowerCase().includes(f)) {
+          out.push(n.part ? { id: n.id, name: n.name, depth: d, parent, part_id: n.part.id }
+            : { id: n.id, name: n.name, depth: d, parent, parts: n.partList.length, children: n.children.length, ...(d >= maxDepth && n.children.length ? { collapsed: true } : {}) });
+        }
+        if (d < maxDepth) for (const c of n.children) walk(c, d + 1, n.id);
+      };
+      walk(t.rootNode, 0, null);
+      return { tab: t.name, nodes: out, truncated, note: 'parts: number of parts below an assembly node; part_id: a single part. collapsed: deeper nodes not listed (raise max_depth). Use node ids in set_explode_plan steps (nodes), part ids (parts).' };
+    }
+    case 'explode_get': return explodeOut(cmdTab(a.tab));
+    case 'explode_set': {
+      const t = cmdTab(a.tab);
+      if (!Array.isArray(a.steps)) throw new Error('steps: 단계 목록이 필요합니다 (빈 목록: 모두 지우기).');
+      const byId = new Map(t.parts.map((p) => [p.id, p]));
+      const liveNodes = new Map();
+      (function walk(n) { liveNodes.set(n.id, n); for (const c of n.children) walk(c); })(t.rootNode);
+      const raw = a.steps.map((s, i) => { // everything is checked before the plan changes
+        const at = `steps[${i}]`, list = [];
+        for (const id of s.parts || []) { const p = byId.get(id); if (!p) throw new Error(`${at}: 없는 부품 id ${id} (get_model의 id)`); list.push(p); }
+        for (const id of s.nodes || []) { const n = liveNodes.get(id); if (!n) throw new Error(`${at}: 없는 트리 노드 id ${id} (get_tree의 id)`); list.push(...n.partList); }
+        if (!list.length) throw new Error(`${at}: parts 또는 nodes로 움직일 부품을 지정하세요.`);
+        if (s.axis !== undefined && s.direction !== undefined) throw new Error(`${at}: axis와 direction 중 하나만 지정하세요.`);
+        const dir = s.direction !== undefined ? s.direction : s.axis !== undefined ? s.axis : '+z';
+        const uniq = [...new Set(list)];
+        return { parts: uniq, dir, dist: s.distance_mm, start: s.start_s, dur: s.duration_s, name: typeof s.name === 'string' && s.name ? s.name : explodeGroupName(t, uniq) };
+      });
+      const steps = EX.checkPlan(raw);
+      record(t);
+      const ex = exState(t);
+      ex.playing = 0;
+      ex.steps = steps;
+      explodePlanChanged(t);
+      const show = a.show || 'exploded';
+      let warning;
+      if (show === 'exploded' || show === 'assembled') {
+        const ok = setExplodeTime(t, show === 'exploded' ? EX.duration(steps) : 0);
+        if (!ok) warning = explodeBlock(t);
+      }
+      return { ...explodeOut(t), ...(warning ? { warning } : {}) };
+    }
+    case 'explode_time': {
+      const t = cmdTab(a.tab), ex = exState(t);
+      if ((a.time_s === undefined) === (a.at === undefined)) throw new Error('time_s 또는 at 중 하나를 지정하세요.');
+      stopExplode(t);
+      const total = EX.duration(ex.steps);
+      const want = a.at === 'start' ? 0 : a.at === 'end' ? total : a.time_s;
+      if (!setExplodeTime(t, want)) throw new Error(explodeBlock(t) || '분해 시간을 바꿀 수 없습니다.');
+      return explodeOut(t);
     }
     case 'joints': {
       const t = cmdTab(a.tab);
@@ -4986,6 +5427,7 @@ async function runCommand(cmd, a, run = { cancelled: false, onCancel: [] }) {
     case 'section': {
       const t = cmdTab(a.tab), S = t.section;
       if (a.axis === 'off') { for (const k of ['x', 'y', 'z', 'c']) S[k].on = false; }
+      else if (a.enabled !== false && exploded(t)) throw new Error('분해된 동안에는 단면을 켤 수 없습니다. set_explode_time(at: "start")으로 조립 상태로 되돌린 뒤 다시 시도하세요.');
       else {
         if (!['x', 'y', 'z'].includes(a.axis)) throw new Error("axis: 'x', 'y', 'z' 또는 'off'");
         const st = S[a.axis], wasOn = st.on;
@@ -5146,6 +5588,7 @@ function loop(now) {
   const tab = active;
   if (tab && !tab.loading) {
     if (camAnim && camAnim.tab === tab) { if (!camAnim.step(now)) camAnim = null; needsRender = true; }
+    if (tab.explode && tab.explode.playing) { stepExplodePlay(tab, now); needsRender = true; }
     if (controls.enabled && controls.update()) needsRender = true;
   }
   const moving = interacting || now - interactEnd < 200 || !!camAnim;
@@ -5200,6 +5643,10 @@ window.__sv = {
   faceData, faceMeasure, setVisible, autoFlip, axisRange, requestRender, viewCam, describeEntity, setEntities, viewNormalTo, faceOutline, dxfText, openDxfDialog, actionFace, closestBetween, faceFrame, measurePair,
   get persistentGeometries() { let n = 0; originScene.traverse((o) => { if (o.geometry) n++; }); return n; },
   get tabs() { return tabs; }, get active() { return active; }, THREE, renderer, controls, setView, setMode, selectParts, pick, pool,
+  // exploded view and the automation commands (MCP tools) as the page runs them
+  explode: { add: addExplodeStep, setTime: setExplodeTime, play: playExplode, stop: stopExplode, state: exState, toggle: toggleExplodePanel, visibleBox, reachOf },
+  runCommand: (cmd, args) => runCommand(cmd, args || {}),
+  get mode() { return mode; },
   loadUrl: (url, name) => loadBuffer(name || url.split('/').pop(), async () => (await fetch(url)).arrayBuffer(), 0),
   stats: () => ({ fps, lastRenderMs, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, tabs: tabs.length,
     loading: tabs.some((t) => t.loading), loadTimes: tabs.map((t) => ({ name: t.name, ms: t.loadTimeMs, parts: t.parts.length, tris: t.triCount })) }),

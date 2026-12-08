@@ -30,9 +30,57 @@ const TOOLS = [
   },
   {
     name: 'get_model',
-    description: 'Parts of a tab: name, URDF link, visibility, selection, triangles and bounding box (mm, world coordinates in the current pose).',
+    description: 'Parts of a tab: id, name, URDF link, visibility, selection, triangles and bounding box (mm, world coordinates where the part is shown now, exploded view included).',
     inputSchema: { type: 'object', properties: { tab: TAB, filter: { type: 'string', description: 'Case-insensitive substring of the part or link name' }, limit: { type: 'integer', minimum: 1, maximum: 2000, description: 'Default 200' } } },
     cmd: 'model',
+  },
+  {
+    name: 'get_tree',
+    description: 'Model tree of a tab: nodes with id, name, depth and parent id; an assembly node gives the number of parts below it, a single part its part_id. Use node ids to move a whole sub-assembly in set_explode_plan; names can repeat, ids cannot.',
+    inputSchema: { type: 'object', properties: { tab: TAB, max_depth: { type: 'integer', minimum: 0, maximum: 64, description: 'Default 3' }, filter: { type: 'string', description: 'Case-insensitive substring of the node name' } } },
+    cmd: 'tree',
+  },
+  {
+    name: 'get_explode_plan',
+    description: 'The exploded-view plan of a tab: steps (moved part ids, direction, distance mm, start and duration s), its current time and whether the model is shown exploded.',
+    inputSchema: { type: 'object', properties: { tab: TAB } },
+    cmd: 'explode_get',
+  },
+  {
+    name: 'set_explode_plan',
+    description: 'Replace the exploded-view plan (an empty list removes it). Each step moves a rigid group of parts in a straight line: parts by id (get_model) and/or whole sub-assemblies by node id (get_tree), direction as an axis or a vector, distance in mm. A step without start_s begins when the steps before it end; duration_s defaults to 1. A part in several steps moves by their sum. Only a view: the model, measurements and placements do not change. While exploded, measuring, moving parts, sections and adding parts are off. Then check it with screenshot.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: TAB,
+        steps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              parts: { type: 'array', items: { type: 'integer' }, description: 'Part ids (get_model)' },
+              nodes: { type: 'array', items: { type: 'integer' }, description: 'Model-tree node ids (get_tree): all parts below' },
+              axis: { type: 'string', enum: ['+x', '-x', '+y', '-y', '+z', '-z'], description: 'Direction (default +z)' },
+              direction: { type: 'array', items: { type: 'number' }, description: 'Direction vector [x, y, z] instead of axis' },
+              distance_mm: { type: 'number', description: 'How far (mm); negative goes the other way' },
+              start_s: { type: 'number', minimum: 0 },
+              duration_s: { type: 'number', minimum: 0.01, description: 'Seconds (> 0, default 1)' },
+              name: { type: 'string', description: 'Label in the panel (default: the sub-assembly or part name)' },
+            },
+            required: ['distance_mm'],
+          },
+        },
+        show: { type: 'string', enum: ['exploded', 'assembled', 'keep'], description: 'Time to show afterwards: the end (default), 0, or keep the current time' },
+      },
+      required: ['steps'],
+    },
+    cmd: 'explode_set',
+  },
+  {
+    name: 'set_explode_time',
+    description: 'Show the exploded-view plan at a time: time_s in seconds, or at "start" (assembled) / "end" (fully exploded). Fails while a section is on.',
+    inputSchema: { type: 'object', properties: { tab: TAB, time_s: { type: 'number', minimum: 0 }, at: { type: 'string', enum: ['start', 'end'] } } },
+    cmd: 'explode_time',
   },
   {
     name: 'get_joints',
@@ -132,6 +180,7 @@ function invalid(schema, v, at) {
 
 const INSTRUCTIONS = 'StepViewer shows CAD models (STEP, SolidWorks, Parasolid, URDF robots, STL/OBJ) in a window on this PC. '
   + 'Start with viewer_status or open_files (absolute paths). Units are mm and degrees. For URDF robots use get_joints, then set_joints; '
+  + 'for an exploded view use get_tree / get_model, then set_explode_plan and set_explode_time; '
   + 'check the result with screenshot. Commands act on the window the user used last.';
 
 module.exports = function runMcp(ctx) {
