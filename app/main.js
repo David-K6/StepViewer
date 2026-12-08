@@ -60,10 +60,11 @@ const workerAssetsReady = (async () => {
       if (!r.ok) throw new Error(`${u}: ${r.status}`);
       return URL.createObjectURL(new Blob([await r.arrayBuffer()], { type }));
     };
-    const [occt, sw, xt, stl, urdf, wasm, wk] = await Promise.all([
+    const [occt, sw, xt, stl, urdf, split, wasm, wk] = await Promise.all([
       blobUrl('vendor/occt-import-js.js', 'text/javascript'), blobUrl('swfile.js', 'text/javascript'), blobUrl('xtfile.js', 'text/javascript'),
-      blobUrl('stlfile.js', 'text/javascript'), blobUrl('urdffile.js', 'text/javascript'), blobUrl('vendor/occt-import-js.wasm', 'application/wasm'), blobUrl('worker.js', 'text/javascript')]);
-    const boot = `self.__svAssets=${JSON.stringify({ occt, sw, xt, stl, urdf, wasm })};importScripts(${JSON.stringify(wk)});`;
+      blobUrl('stlfile.js', 'text/javascript'), blobUrl('urdffile.js', 'text/javascript'), blobUrl('stepsplit.js', 'text/javascript'),
+      blobUrl('vendor/occt-import-js.wasm', 'application/wasm'), blobUrl('worker.js', 'text/javascript')]);
+    const boot = `self.__svAssets=${JSON.stringify({ occt, sw, xt, stl, urdf, split, wasm })};importScripts(${JSON.stringify(wk)});`;
     workerUrl = URL.createObjectURL(new Blob([boot], { type: 'text/javascript' }));
   } catch (e) { console.warn('[StepViewer] worker prefetch failed, using the server copy', e); }
 })();
@@ -107,6 +108,7 @@ class ParserPool {
       w._job = job;
       w.onmessage = (ev) => {
         if (w._job !== job) return; // cancelled
+        if (ev.data.progress) { if (job.owner) job.owner.parseNote = ev.data.progress; return; } // e.g. split read: piece i/n
         if (ev.data.need) { // worker asks for a referenced file
           const reply = (buf) => { if (w._job === job) w.postMessage({ needReply: ev.data.rid, buffer: buf || null }, buf ? [buf] : []); };
           Promise.resolve(job.resolveFile ? job.resolveFile(ev.data.need) : null).then(reply, () => reply(null));
@@ -416,7 +418,7 @@ async function cachePut(key, data) {
 
 /** a cached result must be structurally sound with finite coordinates (never trust stored data blindly) */
 function cachedGeometryOk(r) {
-  if (!r || !Array.isArray(r.meshes) || !r.meshes.length || !r.tree) return false;
+  if (!r || !Array.isArray(r.meshes) || !r.meshes.length || !r.tree || !hasTriangles(r)) return false;
   for (const m of r.meshes) {
     if (!m || !m.position || !m.index || m.position.length % 3) return false;
     const p = m.position;
@@ -426,6 +428,9 @@ function cachedGeometryOk(r) {
   }
   return true;
 }
+
+/** parts but not one triangle: nothing to show (older versions cached such results) */
+const hasTriangles = (r) => r.meshes.some((m) => m && m.index && m.index.length);
 
 async function contentHash(buffer) {
   try {
@@ -460,6 +465,10 @@ async function parseFile(name, getBuffer, size, resolveFile, owner, job) {
     if (gone()) return null;
     if (!result) {
       result = await pool.parse(name, buffer, quality, resolveFile, window.__svParseOpts || {}, owner);
+      // products without a single triangle (OpenCascade gave up, e.g. out of memory): an error, not an empty view
+      if (result.meshes && result.meshes.length && !hasTriangles(result) && !(result.missing && result.missing.length)) {
+        throw new Error('형상을 읽었지만 표시할 면(삼각형)을 하나도 만들지 못했습니다. 파일이 너무 크거나(메모리 부족) 형상이 손상되었을 수 있습니다.');
+      }
       // results that depend on other files (used or missing ones) change when those files do -> never cache them
       if (cacheKey && !gone() && !(result.usedSiblings && result.usedSiblings.length) && !(result.missing && result.missing.length)) cachePut(cacheKey, result);
     }
@@ -478,6 +487,7 @@ function loadWarnings(name, result) {
     const list = missing.slice(0, 4).join(', ') + (missing.length > 4 ? ` 외 ${missing.length - 4}개` : '');
     warn.push(`표시 데이터가 없는 부품 ${missing.length}개를 건너뛰었습니다 (${list}). 부품(또는 원본 STEP) 파일을 같은 폴더에 두고 열거나, 조립품과 함께 끌어다 놓으세요.`);
   }
+  if (result.split && result.split.failed) warn.push(`큰 파일이라 ${result.split.pieces}조각으로 나눠 읽었는데, 그중 ${result.split.failed}조각의 형상을 만들지 못해 일부 부품이 보이지 않을 수 있습니다.`);
   if (result.invalidFaces) warn.push(`손상된 표시 데이터 면 ${result.invalidFaces}개를 건너뛰었습니다. 파일이 손상되었을 수 있습니다.`);
   const xs = result.xtSkipped;
   if (xs && (xs.faces || xs.bodies)) warn.push(`지원하지 않는 Parasolid 형상이 있어 ${xs.faces ? `면 ${xs.faces}개` : ''}${xs.faces && xs.bodies ? ', ' : ''}${xs.bodies ? `바디 ${xs.bodies}개` : ''}를 표시하지 못했습니다.`);
@@ -492,7 +502,7 @@ async function loadBuffer(name, getBuffer, size, resolveFile = null) {
   activateTab(tab);
   const t0 = performance.now();
   const timer = setInterval(() => {
-    if (active === tab) $('loadingText').textContent = `${name} 해석 중… ${((performance.now() - t0) / 1000).toFixed(1)}s`;
+    if (active === tab) $('loadingText').textContent = `${name} 해석 중…${tab.parseNote ? ` (${tab.parseNote})` : ''} ${((performance.now() - t0) / 1000).toFixed(1)}s`;
   }, 200);
   try {
     const r = await parseFile(name, getBuffer, size, resolveFile, tab, tab);
@@ -502,7 +512,9 @@ async function loadBuffer(name, getBuffer, size, resolveFile = null) {
     const tParsed = performance.now();
     buildModel(tab, result);
     const tBuilt = performance.now();
-    tab.loadInfo = `크기 ${(size / 1048576).toFixed(2)} MB · ${fromCache ? '캐시' : '해석'} ${((tParsed - t0) / 1000).toFixed(2)}s · 생성 ${((tBuilt - tParsed) / 1000).toFixed(2)}s`;
+    tab.loadInfo = `크기 ${(size / 1048576).toFixed(2)} MB · ${fromCache ? '캐시' : '해석'} ${((tParsed - t0) / 1000).toFixed(2)}s · 생성 ${((tBuilt - tParsed) / 1000).toFixed(2)}s`
+      + (result.split ? ` · ${result.split.pieces}조각 분할` : '');
+    tab.parseNote = null;
     tab.loadTimeMs = tBuilt - t0;
     tab.loading = false;
     console.info(`[StepViewer] ${name}: ${tab.loadInfo}`, result.timing);
