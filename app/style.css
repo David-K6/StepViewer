@@ -120,6 +120,20 @@ input[type=range] { accent-color: var(--acc); }
 .exrow .ex3.hidden { display: none; }
 .exrow .row-btns .btn { padding: 1px 5px; }
 .exrow.active .exn { color: #ffd166; font-weight: 700; }
+.exrow.collide .exn { color: #ff7b72; font-weight: 700; }
+.exrow .exwarn { color: #ff9b93; border-color: #ff7b7266; }
+.exrow .exwarn.hidden { display: none; }
+.exsug { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 0 2px 26px; font-size: 11px; color: var(--muted); }
+.exsug .hint { width: 100%; padding: 0; }
+.exsug .exdirc { font-size: 11px; padding: 1px 6px; }
+.exsug .exdirc.free { color: #8fe3a1; }
+.exsug .exdirc.blocked { color: #ff9b93; opacity: 0.85; }
+.exsug .exdirc.cur { border-color: #9cc7ff; }
+.excheck { font-size: 12px; padding: 4px 6px 0; color: var(--muted); }
+.excheck.hidden { display: none; }
+.excheck.ok { color: #8fe3a1; }
+.excheck.warn { color: #ffd166; }
+.excheck.bad { color: #ff9b93; }
 .sec-row { display: grid; grid-template-columns: 46px 1fr 72px 28px; gap: 6px; align-items: center; padding: 3px 8px; }
 .sec-row[data-axis=c] { grid-template-columns: 46px 1fr 72px 28px; }
 .sec-row input[type=number] { width: 72px; }

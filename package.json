@@ -19,7 +19,8 @@
     "mcptest": "node scripts/mcptest.js",
     "placetest": "node scripts/placetest.js",
     "explodetest": "node scripts/explodetest.js",
-    "videotest": "node scripts/videotest.js"
+    "videotest": "node scripts/videotest.js",
+    "collidetest": "node scripts/collidetest.js"
   },
   "keywords": [],
   "author": "",

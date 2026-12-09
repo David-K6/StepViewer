@@ -83,6 +83,25 @@ const TOOLS = [
     cmd: 'explode_time',
   },
   {
+    name: 'check_explode_plan',
+    description: 'Check the exploded-view plan for collisions: does a step run a part into another part (straight-line moves, the real geometry, hidden parts ignored)? Faces that only touch or slide along each other are fine (a part lifting off a plate, a shaft leaving its bore); a part pushed into another is reported, per step, with the part it hits, the time and the point (mm, where it is drawn then). Overlaps narrower than overlap_mm (default 0.001 x the model diagonal: tessellation; at most a tenth of the thinner part) are ignored. Returns ok = no collision.',
+    inputSchema: { type: 'object', properties: { tab: TAB,
+      clearance_mm: { type: 'number', minimum: 0.001, maximum: 10, description: 'Faces closer than this touch (default 0.01, at least 0.001)' },
+      overlap_mm: { type: 'number', minimum: 0.0001, maximum: 100, description: 'Ignore overlaps (seen along the motion) narrower than this (default 0.001 x the model diagonal); never more than a tenth of the thinner part\'s smallest size' } } },
+    cmd: 'explode_check', timeout: 600000,
+  },
+  {
+    name: 'suggest_explode_directions',
+    description: 'Which ways can a group of parts move free (no collision) for distance_mm from where it is: the six axes, the axes of its round faces (bolts, shafts, holes, bearings) and the step\'s own direction are tried. Give a step (its parts and start time) or parts / nodes (as assembled, or at time_s of the plan). Returns the directions, best first: free, or how far until which part blocks it.',
+    inputSchema: { type: 'object', properties: { tab: TAB,
+      step: { type: 'integer', minimum: 0, description: 'Step index (get_explode_plan): its parts, from where they are when it starts' },
+      parts: { type: 'array', items: { type: 'integer' }, description: 'Part ids (get_model), instead of step' },
+      nodes: { type: 'array', items: { type: 'integer' }, description: 'Model-tree node ids (get_tree), instead of step' },
+      distance_mm: { type: 'number', minimum: 0.001, description: 'How far to go (default: the step\'s distance, else 0.3 x the model diagonal)' },
+      time_s: { type: 'number', minimum: 0, description: 'With parts / nodes: from where the plan has them at this time (default 0: assembled)' } } },
+    cmd: 'explode_directions', timeout: 600000,
+  },
+  {
     name: 'export_video',
     description: 'Save the exploded-view plan of a tab as an MP4 video (H.264): it holds assembled, explodes, holds exploded (and with round_trip assembles again), rendered frame by frame at a fixed size and frame rate. The camera is fitted around everything the video shows (camera "fit", default) or kept as the view is now ("current"), and can turn orbit_deg degrees about the view\'s up axis. Measurements, sections and handles are not in the video. Needs a plan (set_explode_plan) and no section. Returns the file path, size, frames and duration.',
     inputSchema: {
@@ -201,7 +220,7 @@ function invalid(schema, v, at) {
 
 const INSTRUCTIONS = 'StepViewer shows CAD models (STEP, SolidWorks, Parasolid, URDF robots, STL/OBJ) in a window on this PC. '
   + 'Start with viewer_status or open_files (absolute paths). Units are mm and degrees. For URDF robots use get_joints, then set_joints; '
-  + 'for an exploded view use get_tree / get_model, then set_explode_plan and set_explode_time (export_video saves it as MP4); '
+  + 'for an exploded view use get_tree / get_model, then set_explode_plan and set_explode_time (check_explode_plan finds collisions, suggest_explode_directions free ways; export_video saves it as MP4); '
   + 'check the result with screenshot. Commands act on the window the user used last.';
 
 module.exports = function runMcp(ctx) {
