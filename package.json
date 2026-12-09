@@ -1,6 +1,6 @@
 {
   "name": "stepviewer",
-  "version": "0.0.12",
+  "version": "0.0.13",
   "description": "Lightweight STEP/IGES viewer (single exe)",
   "main": "server.js",
   "scripts": {
@@ -18,7 +18,8 @@
     "urdftest": "node scripts/urdftest.js",
     "mcptest": "node scripts/mcptest.js",
     "placetest": "node scripts/placetest.js",
-    "explodetest": "node scripts/explodetest.js"
+    "explodetest": "node scripts/explodetest.js",
+    "videotest": "node scripts/videotest.js"
   },
   "keywords": [],
   "author": "",

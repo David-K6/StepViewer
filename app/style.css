@@ -203,6 +203,13 @@ input[type=range] { accent-color: var(--acc); }
 .dxf-row input, .dxf-row select { flex: 1; min-width: 0; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 5px 7px; font: inherit; }
 .dxf-row .btn { margin-top: 0; float: none; }
 .upd-msg.ok { color: #7ee787; }
+/* exploded-view video */
+.vgrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; margin: 6px 0 10px; }
+.vgrid label { display: flex; align-items: center; gap: 8px; white-space: nowrap; min-width: 0; }
+.vgrid select, .vgrid input[type=number] { flex: 1; min-width: 0; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 5px 7px; font: inherit; }
+#vidProg, #videoBusyProg { width: 100%; height: 10px; margin-top: 6px; accent-color: var(--acc2); }
+#videoBusy { z-index: 60; }
+#vidProg.hidden { display: none; }
 
 /* ---------------------------------------------------------------- touch + phone layout */
 html, body { height: 100dvh; }
@@ -318,6 +325,8 @@ body { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
   .modal-body table { font-size: 13px; }
   .modal-body .btn { height: 40px; }
   .dxf-row { flex-wrap: wrap; white-space: normal; }
+  .vgrid { grid-template-columns: 1fr; }
+  .vgrid select, .vgrid input[type=number] { height: 40px; font-size: 16px; }
   #dxfDirRow label { width: 100%; }
   .dxf-row input, .dxf-row select { height: 40px; }
   .upd-actions { flex-wrap: wrap; }
