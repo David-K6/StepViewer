@@ -69,7 +69,7 @@ function getBuildId() {
   if (buildId) return buildId;
   if (!sea) return (buildId = 'dev');
   const h = crypto.createHash('sha1').update(getVersion());
-  for (const f of ['index.html', 'main.js', 'worker.js', 'swfile.js', 'xtfile.js', 'stlfile.js', 'urdffile.js', 'stepsplit.js', 'explode.js', 'style.css', 'vendor/three.module.js', 'vendor/three.core.js',
+  for (const f of ['index.html', 'main.js', 'worker.js', 'swfile.js', 'xtfile.js', 'stlfile.js', 'urdffile.js', 'stepsplit.js', 'explode.js', 'mp4mux.js', 'style.css', 'vendor/three.module.js', 'vendor/three.core.js',
     'vendor/three-mesh-bvh.module.js', 'vendor/occt-import-js.js', 'vendor/addons/OrbitControls.js', 'vendor/addons/TransformControls.js', 'vendor/addons/CSS2DRenderer.js']) {
     const b = getAsset(f);
     h.update(f).update(b || '');
@@ -260,6 +260,77 @@ function saveExport(body) {
   }
   log('saved export', file);
   return { ok: true, path: file };
+}
+// ---- video exports (binary, streamed): the same rules as saveExport, for .mp4
+const VIDEO_EXT = /\.mp4$/i, VIDEO_MAX = 4e9; // (one MP4 chunk offset is 32-bit)
+const NO_HARD_LINKS = process.env.STEPVIEWER_TEST_NO_HARD_LINKS === '1'; // tests: the path for drives without hard links
+/** a place to save a video: { dir, name, file } or { error } */
+function videoTarget(dir, name) {
+  dir = typeof dir === 'string' ? dir.trim() : '';
+  name = typeof name === 'string' ? name.trim() : '';
+  if (!dir || !path.isAbsolute(dir)) return { error: '저장 폴더는 전체 경로(예: C:\\Users\\...\\Videos)로 입력해 주세요.' };
+  if (!name || /[\\/:*?"<>|]/.test(name) || name === '.' || name === '..') return { error: '파일 이름에 사용할 수 없는 문자가 있습니다 ( \\ / : * ? " < > | ).' };
+  if (!VIDEO_EXT.test(name)) return { error: '파일 이름은 .mp4로 끝나야 합니다.' };
+  try { if (!fs.statSync(dir).isDirectory()) return { error: `폴더가 아닙니다: ${dir}` }; } catch { return { error: `폴더를 찾을 수 없습니다: ${dir}` }; }
+  return { dir, name, file: path.join(dir, name) };
+}
+/** POST /api/save/video-check {dir, name} -> { ok, path, exists } or { error } */
+function videoCheck(body) {
+  const t = videoTarget(body.dir, body.name);
+  if (t.error) return t;
+  let st = null;
+  try { st = fs.lstatSync(t.file); } catch { /* free */ }
+  if (st && st.isDirectory()) return { error: `같은 이름의 폴더가 있습니다: ${t.name}` };
+  return { ok: true, path: t.file, exists: !!st };
+}
+/** POST /api/save/video, body = the file, headers X-Save-Dir / X-Save-Name (URI-encoded), X-Overwrite: 1.
+ *  Written to a temporary file next to it first: an existing file is replaced only by a complete one (and only with
+ *  X-Overwrite), never written into (a link at that name is replaced, not followed). */
+function videoSave(req) {
+  return new Promise((resolve) => {
+    const dec = (h) => { try { return decodeURIComponent(String(req.headers[h] || '')); } catch { return ''; } };
+    const t = videoTarget(dec('x-save-dir'), dec('x-save-name'));
+    if (t.error) { req.resume(); return resolve(t); }
+    const overwrite = req.headers['x-overwrite'] === '1';
+    const tmp = path.join(t.dir, `.${t.name}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+    let out;
+    try { out = fs.createWriteStream(tmp, { flags: 'wx' }); } catch (e) { req.resume(); return resolve({ error: `저장하지 못했습니다 (${e.code || e.message}).` }); }
+    let total = 0, failed = null;
+    const drop = () => { try { fs.unlinkSync(tmp); } catch { /* gone */ } };
+    req.on('data', (c) => { total += c.length; if (total > VIDEO_MAX && !failed) { failed = '파일이 너무 큽니다 (4 GB 이하).'; req.unpipe(out); out.destroy(); req.resume(); } });
+    req.on('aborted', () => { failed = failed || '전송이 끊겼습니다.'; out.destroy(); });
+    out.on('error', (e) => { failed = failed || `저장하지 못했습니다 (${e.code || e.message}).`; });
+    out.on('close', () => {
+      if (failed || !total) { drop(); return resolve({ error: failed || '저장할 내용이 없습니다.' }); }
+      try {
+        if (overwrite) {
+          let st = null;
+          try { st = fs.lstatSync(t.file); } catch { /* free */ }
+          if (st && st.isDirectory()) { drop(); return resolve({ error: `같은 이름의 폴더가 있습니다: ${t.name}` }); }
+          fs.renameSync(tmp, t.file);
+        } else {
+          let linked = false;
+          try { if (NO_HARD_LINKS) throw Object.assign(new Error('no hard links'), { code: 'ENOTSUP' }); fs.linkSync(tmp, t.file); linked = true; } catch (e) { if (e.code === 'EEXIST') { drop(); throw e; } } // taken: no overwriting
+          if (linked) drop();
+          else { // a drive without hard links (FAT, some network shares): a copy that fails when the name is taken
+            try { fs.copyFileSync(tmp, t.file, fs.constants.COPYFILE_EXCL); } catch (e) {
+              if (e.code !== 'EEXIST') { try { fs.unlinkSync(t.file); } catch { /* not made */ } } // a part written by this copy
+              drop();
+              throw e;
+            }
+            drop();
+          }
+        }
+      } catch (e) {
+        if (e.code === 'EEXIST') return resolve({ error: `같은 이름의 파일이 이미 있습니다: ${t.name}`, exists: true, path: t.file });
+        drop();
+        return resolve({ error: `저장하지 못했습니다 (${e.code || e.message}).` });
+      }
+      log('saved video', t.file, total);
+      resolve({ ok: true, path: t.file, bytes: total });
+    });
+    req.pipe(out);
+  });
 }
 // ---- native dialogs (Windows) ----
 // A new PowerShell for each dialog takes 1-2 s to start .NET and load Windows Forms before anything shows. One hidden
@@ -652,6 +723,14 @@ function createServer(initialIds) {
           const body = JSON.parse(await readBody(req, 64e6) || '{}');
           const r = saveExport(body);
           return json(res, r.error && !r.exists ? 400 : 200, r); // "already exists" is an answer, not a failure
+        }
+        if (p === '/api/save/video-check' && req.method === 'POST') {
+          const r = videoCheck(JSON.parse(await readBody(req) || '{}'));
+          return json(res, 200, r); // a refused place is an answer (the page says why)
+        }
+        if (p === '/api/save/video' && req.method === 'POST') {
+          const r = await videoSave(req);
+          return json(res, r.error && !r.exists ? 400 : 200, r);
         }
         return json(res, 404, { error: 'not found' });
       }

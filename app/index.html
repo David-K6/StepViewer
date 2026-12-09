@@ -177,6 +177,7 @@
       <div class="panel-head"><span id="explodeTitle">분해도</span>
         <div class="row-btns">
           <button class="btn sm" id="btnExAdd" title="선택한 부품을 한 묶음으로 움직이는 단계를 추가 (트리에서 조립품을 고르면 통째로)">＋ 선택 부품</button>
+          <button class="btn sm" id="btnExVideo" title="분해도를 MP4 영상으로 저장">🎬 영상</button>
           <button class="btn sm" id="btnExClear" title="모든 단계 지우기">모두 지우기</button>
         </div>
       </div>
@@ -264,6 +265,48 @@
   </div>
 </div>
 
+<div id="videoDlg" class="modal hidden">
+  <div class="modal-body dxf">
+    <h3>분해도 영상 만들기 (MP4)</h3>
+    <div id="vidInfo" class="muted dxf-info"></div>
+    <div class="vgrid">
+      <label>해상도<select id="vidSize">
+        <option value="720">1280 × 720</option>
+        <option value="1080" selected>1920 × 1080</option>
+        <option value="1440">2560 × 1440</option>
+        <option value="2160">3840 × 2160 (4K)</option>
+      </select></label>
+      <label>프레임<select id="vidFps"><option value="24">24 fps</option><option value="30" selected>30 fps</option><option value="60">60 fps</option></select></label>
+      <label>카메라<select id="vidCam"><option value="fit" selected>전체가 보이게 맞춤</option><option value="current">지금 시점 그대로</option></select></label>
+      <label title="영상 동안 카메라가 모델 둘레를 도는 각도 (0: 고정)">회전 (°)<input id="vidOrbit" type="number" step="15" value="0"></label>
+      <label title="처음(조립)과 끝(분해)에서 멈춰 있는 시간">앞뒤 멈춤 (초)<input id="vidHold" type="number" step="0.5" min="0" value="0.5"></label>
+      <label class="chk" title="분해한 뒤 다시 조립되는 모습까지"><input type="checkbox" id="vidRound"> 다시 조립까지</label>
+    </div>
+    <div id="vidDirRow" class="dxf-row">
+      <label for="vidDir">저장 폴더</label>
+      <input id="vidDir" spellcheck="false">
+      <button class="btn sm" id="btnVidBrowse">찾아보기…</button>
+    </div>
+    <label class="dxf-row">파일 이름 <input id="vidName" spellcheck="false"></label>
+    <p id="vidWebNote" class="muted hidden">만들기를 누르면 브라우저의 저장 창(또는 다운로드)으로 저장합니다.</p>
+    <progress id="vidProg" class="hidden" max="1" value="0"></progress>
+    <p id="vidMsg" class="upd-msg"></p>
+    <div class="upd-actions">
+      <span class="spacer"></span>
+      <button class="btn primary" id="btnVidCreate">만들기</button>
+      <button class="btn" id="btnVidClose">닫기</button>
+    </div>
+  </div>
+</div>
+
+<div id="videoBusy" class="modal hidden">
+  <div class="modal-body">
+    <p id="videoBusyText">분해도 영상을 만드는 중…</p>
+    <progress id="videoBusyProg" max="1" value="0"></progress>
+    <div class="upd-actions"><span class="spacer"></span><button class="btn" id="btnVideoBusyCancel">취소</button></div>
+  </div>
+</div>
+
 <div id="dxfDlg" class="modal hidden">
   <div class="modal-body dxf">
     <h3>DXF로 내보내기</h3>
@@ -336,6 +379,7 @@
   </div>
 </div>
 <script src="explode.js"></script>
+<script src="mp4mux.js"></script>
 <script type="module" src="main.js"></script>
 </body>
 </html>

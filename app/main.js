@@ -291,6 +291,7 @@ function closeTab(tab) {
   const i = tabs.indexOf(tab);
   if (i < 0) return;
   tab.closed = true;
+  if (videoJob && videoJob.tab === tab) cancelVideo(videoJob); // its video stops (encoding or saving)
   tabs.splice(i, 1);
   if (placeReady) forgetPlacement(tab);
   if (pickInto === tab) pickInto = null;
@@ -350,6 +351,7 @@ function matchRefName(names, want) {
 
 /** @param into a loaded tab: the files' parts are added to it (부품 추가) instead of opening as new tabs */
 async function openFiles(fileList, into = null) {
+  if (videoJob) { toast('영상을 만드는 동안에는 파일을 열 수 없습니다.', true); return; }
   const files = [...fileList];
   for (const f of files) if (!CAD_EXT.test(f.name)) toast(`지원하지 않는 형식: ${f.name}`, true);
   const cad = files.filter((f) => CAD_EXT.test(f.name));
@@ -4442,7 +4444,7 @@ viewportEl.addEventListener('pointerdown', (e) => {
 }, { capture: true });
 function dragBodyTo(e) {
   const d = bodyDrag;
-  if (active !== d.tab) return;
+  if (active !== d.tab || videoJob) return;
   if (!d.started) {
     if (Math.hypot(e.clientX - d.x, e.clientY - d.y) <= (d.touch ? TOUCH_SLOP : 4)) return;
     d.started = true;
@@ -4679,7 +4681,7 @@ function renderExplodePanel() {
   if (!explodeOpen || !tab || tab.loading) return;
   const ex = exState(tab), el = $('exList');
   $('explodeTitle').textContent = `분해도 (${ex.steps.length}단계)`;
-  $('btnExClear').disabled = !ex.steps.length;
+  $('btnExClear').disabled = $('btnExVideo').disabled = !ex.steps.length;
   // the rows are made again only when their number changes; otherwise their values are filled in place, so a button
   // pressed right after typing a value (the input's change comes first) is still there to be clicked
   const rows = el.querySelectorAll('.exrow');
@@ -4827,8 +4829,402 @@ $('exList').addEventListener('click', (e) => {
   }
 });
 
+// ---------------------------------------------------------------- exploded-view video (영상 만들기)
+// The plan is played frame by frame at a fixed size and frame rate - not in real time - on a renderer of its own
+// (its own canvas at the video's size, the tab's scene and lights), encoded to H.264 with WebCodecs and written as an
+// MP4 (mp4mux.js). The tab's camera takes the video's view only while a frame is drawn (the window keeps its own);
+// the window shows the plan's time as the video goes. Measurements, sections, handles and the origin marker are not
+// in the video. While it is made, nothing else can be done (a dialog covers the window; Esc cancels).
+var videoJob = null, videoOpenLater = []; // eslint-disable-line no-var
+const VIDEO_SIZES = { 720: [1280, 720], 1080: [1920, 1080], 1440: [2560, 1440], 2160: [3840, 2160] };
+const VIDEO_FPS = [24, 25, 30, 50, 60];
+/** checked options of a video: { width, height, fps, camera, orbit, hold, roundTrip } (throws on bad values) */
+function videoOptions(o = {}) {
+  const width = o.width ?? 1920, height = o.height ?? 1080, fps = o.fps ?? 30;
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 64 || height < 64 || width > 4096 || height > 4096 || width % 2 || height % 2) {
+    throw new Error('영상 크기는 64…4096 픽셀의 짝수여야 합니다.');
+  }
+  if (!Number.isInteger(fps) || fps < 1 || fps > 120 || 90000 % fps) throw new Error(`프레임 수는 ${VIDEO_FPS.join(', ')} 같은 정수여야 합니다 (90000을 나누어떨어지는 1…120).`);
+  const camera = o.camera ?? 'fit';
+  if (camera !== 'fit' && camera !== 'current') throw new Error("camera: 'fit' 또는 'current'");
+  const orbit = o.orbit ?? 0, hold = o.hold ?? 0.5;
+  if (!Number.isFinite(orbit) || Math.abs(orbit) > 3600) throw new Error('회전 각도는 -3600 … 3600° 범위여야 합니다.');
+  if (!Number.isFinite(hold) || hold < 0 || hold > 60) throw new Error('멈춤 시간은 0 … 60초여야 합니다.');
+  return { width, height, fps, camera, orbit, hold, roundTrip: !!o.roundTrip };
+}
+/** the video's frames: hold assembled, explode, hold exploded [, assemble again, hold]; -> { n, at(i): plan time }.
+ *  Frame i shows i / fps, except the last one, which always shows the end (fully exploded, or assembled again) */
+function videoTimeline(total, o) {
+  const len = o.hold + total + o.hold + (o.roundTrip ? total + o.hold : 0);
+  const n = Math.max(2, Math.ceil(len * o.fps - 1e-9) + 1);
+  const at = (i) => {
+    let s = i >= n - 1 ? len : Math.min(i / o.fps, len);
+    if (s < o.hold) return 0;
+    s -= o.hold;
+    if (s <= total) return s;
+    s -= total;
+    if (s < o.hold || !o.roundTrip) return total;
+    s -= o.hold;
+    return s <= total ? total - s : 0;
+  };
+  return { n, at, len };
+}
+/** where the video's camera is at frame progress f (0..1): from the view now, or fitted around everything the video
+ *  shows (all frames, as the turn may show any side: a sphere), turning `orbit` degrees about the view's up */
+function videoCameraPath(tab, o, steps, tl) {
+  const cam = tab.camera, a = o.width / o.height;
+  const up = cam.up.clone().normalize();
+  let target = tab.target.clone(), off = cam.position.clone().sub(target), zoom = cam.zoom;
+  if (o.camera === 'fit') {
+    const box = new THREE.Box3(), b = new THREE.Box3(), v = new THREE.Vector3();
+    const times = new Set();
+    for (let i = 0; i < tl.n; i++) times.add(tl.at(i));
+    for (const t of times) {
+      const offs = EX.offsets(steps, t);
+      for (const p of tab.parts) {
+        if (!p.visible || !p.mesh.visible) continue;
+        const d = offs.get(p);
+        box.union(d ? b.copy(p.box).translate(v.set(d[0], d[1], d[2])) : p.box);
+      }
+    }
+    if (box.isEmpty()) box.copy(tab.box);
+    const s = box.getBoundingSphere(new THREE.Sphere()), r = Math.max(s.radius, tab.diag * 1e-4);
+    const dir = off.lengthSq() > 0 ? off.clone().normalize() : new THREE.Vector3(1, -1, 0.8).normalize();
+    target = s.center.clone();
+    if (cam.isPerspectiveCamera) {
+      const fov = THREE.MathUtils.degToRad(cam.fov), fit = Math.min(fov, 2 * Math.atan(Math.tan(fov / 2) * a));
+      off = dir.multiplyScalar((r / Math.sin(fit / 2)) * 1.06);
+    } else {
+      off = dir.multiplyScalar(Math.max(reachOf(tab), r * 2) * 2);
+      zoom = Math.min(tab.diag, tab.diag * a) / (r * 1.06); // the orthographic frustum is ±tab.diag high (syncCameraAspect)
+    }
+  }
+  const rad = THREE.MathUtils.degToRad(o.orbit);
+  return (f) => ({ pos: target.clone().add(off.clone().applyAxisAngle(up, rad * f)), target, up, zoom });
+}
+/** draw one frame of the video: the tab's camera takes the video's view for this draw only */
+function renderVideoFrame(tab, xr, st, o) {
+  const cam = tab.camera, a = o.width / o.height;
+  const keep = { pos: cam.position.clone(), quat: cam.quaternion.clone(), up: cam.up.clone(), zoom: cam.zoom, near: cam.near, far: cam.far,
+    aspect: cam.aspect, l: cam.left, r: cam.right, t: cam.top, b: cam.bottom, target: tab.target.clone() };
+  const edgeVis = tab.edgeObjs.map((e) => e.visible), bg = tab.scene.background, swapped = [];
+  try {
+    cam.up.copy(st.up); tab.target.copy(st.target); cam.position.copy(st.pos); cam.zoom = st.zoom;
+    if (cam.isPerspectiveCamera) cam.aspect = a;
+    else { const h = tab.diag; cam.left = -h * a; cam.right = h * a; cam.top = h; cam.bottom = -h; }
+    cam.updateProjectionMatrix(); cam.lookAt(st.target); cam.updateMatrixWorld();
+    if (cam.isPerspectiveCamera) updateClipRange(tab);
+    const rc = viewCam(tab);
+    for (const e of tab.edgeObjs) e.visible = true;
+    tab.scene.background = xr.bg;
+    // drawn with copies of the materials: a renderer leaves a listener on every material it draws until that material
+    // is disposed, and the parts' own materials live as long as the tab (the copies go with the video)
+    tab.scene.traverse((m) => {
+      if (!m.material || Array.isArray(m.material)) return;
+      let c = xr.mats.get(m.material);
+      if (!c) { c = m.material.clone(); xr.mats.set(m.material, c); }
+      swapped.push([m, m.material]);
+      m.material = c;
+    });
+    xr.renderer.render(tab.scene, rc);
+  } finally {
+    for (const [m, mat] of swapped) m.material = mat;
+    tab.scene.background = bg;
+    tab.edgeObjs.forEach((e, i) => { e.visible = edgeVis[i]; });
+    cam.position.copy(keep.pos); cam.quaternion.copy(keep.quat); cam.up.copy(keep.up); cam.zoom = keep.zoom; cam.near = keep.near; cam.far = keep.far;
+    if (cam.isPerspectiveCamera) cam.aspect = keep.aspect; else { cam.left = keep.l; cam.right = keep.r; cam.top = keep.t; cam.bottom = keep.b; }
+    tab.target.copy(keep.target);
+    cam.updateProjectionMatrix(); cam.updateMatrixWorld();
+  }
+}
+/** a renderer of the video's size, with the viewport's background (style.css #viewport) */
+function makeVideoRenderer(w, h) {
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const r = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: 'high-performance', stencil: true });
+  r.localClippingEnabled = true;
+  r.setPixelRatio(1);
+  r.setSize(w, h, false);
+  const g = document.createElement('canvas');
+  g.width = 4; g.height = 256;
+  const c = g.getContext('2d'), grad = c.createLinearGradient(0, 0, 0, 256);
+  grad.addColorStop(0, '#3a4250'); grad.addColorStop(1, '#1d2027');
+  c.fillStyle = grad; c.fillRect(0, 0, 4, 256);
+  const bg = new THREE.CanvasTexture(g);
+  bg.colorSpace = THREE.SRGBColorSpace;
+  const mats = new Map(); // tab material -> its copy for this renderer (see renderVideoFrame)
+  return { renderer: r, canvas, bg, mats, dispose() { for (const c of mats.values()) c.dispose(); mats.clear(); bg.dispose(); r.dispose(); r.forceContextLoss(); } };
+}
+/** an H.264 encoder setting this browser takes for the size (high profile first) */
+async function videoEncoderConfig(w, h, fps) {
+  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') throw new Error('이 브라우저는 영상 인코딩(WebCodecs)을 지원하지 않습니다. 최신 Edge나 Chrome을 사용하세요.');
+  const bitrate = Math.round(Math.min(Math.max(w * h * fps * 0.12, 2e6), 60e6));
+  for (const codec of ['avc1.640033', 'avc1.64002A', 'avc1.640028', 'avc1.4D4033', 'avc1.4D4028', 'avc1.42E033', 'avc1.42E028']) {
+    const cfg = { codec, width: w, height: h, bitrate, framerate: fps, avc: { format: 'avc' }, latencyMode: 'quality' };
+    try { const s = await VideoEncoder.isConfigSupported(cfg); if (s.supported) return { ...cfg, ...s.config, avc: { format: 'avc' } }; } catch { /* next */ }
+  }
+  throw new Error(`이 브라우저에서 ${w}×${h} H.264 영상을 인코딩할 수 없습니다. 해상도를 낮춰 보세요.`);
+}
+const yieldTask = () => new Promise((r) => setTimeout(r, 0)); // (frames of the window may be stopped: no rAF)
+/** make the video of the tab's plan -> { blob, frames, duration, codec, width, height, fps }. job: { cancelled, onProgress } */
+async function encodeExplodeVideo(tab, o, job) {
+  const ex = exState(tab), steps = ex.steps;
+  const total = EX.duration(steps);
+  if (!total) throw new Error('분해도 단계가 없습니다. 먼저 단계를 추가하세요.');
+  const why = explodeBlock(tab);
+  if (why) throw new Error(why);
+  const cfg = await videoEncoderConfig(o.width, o.height, o.fps);
+  if (job.cancelled) throw new Error(VIDEO_CANCELLED);
+  const tl = videoTimeline(total, o);
+  const path = videoCameraPath(tab, o, steps, tl);
+  const was = { t: ex.t, sel: [...tab.selection], hover: tab.hover };
+  let xr = null, encoder = null;
+  try { // (everything from here is undone however it ends: done, failed, cancelled, or the renderer or encoder not made)
+    stopExplode(tab);
+    // no selection or hover tint in the video
+    tab.selection.clear(); tab.hover = null;
+    for (const p of new Set([...was.sel, was.hover].filter(Boolean))) applyPart(tab, p);
+    if (tab.edgeDirty) rebuildEdges(tab);
+    xr = makeVideoRenderer(o.width, o.height);
+    const samples = [];
+    let desc = null, failure = null;
+    encoder = new VideoEncoder({
+      output: (chunk, meta) => {
+        const d = meta && meta.decoderConfig && meta.decoderConfig.description;
+        if (d) desc = ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength).slice() : new Uint8Array(d).slice();
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        samples.push({ data, key: chunk.type === 'key', timestamp: chunk.timestamp });
+      },
+      error: (e) => { failure = e; },
+    });
+    encoder.configure(cfg);
+    const frameUs = 1e6 / o.fps;
+    let lastYield = performance.now();
+    for (let i = 0; i < tl.n; i++) {
+      if (job.cancelled) throw new Error(VIDEO_CANCELLED);
+      if (failure) throw failure;
+      ex.t = tl.at(i);
+      applyExplode(tab);
+      if (tab.edgeDirty) rebuildEdges(tab);
+      renderVideoFrame(tab, xr, path(i / (tl.n - 1)), o);
+      const vf = new VideoFrame(xr.canvas, { timestamp: Math.round(i * frameUs), duration: Math.round(frameUs) });
+      try { encoder.encode(vf, { keyFrame: i % (o.fps * 2) === 0 }); } finally { vf.close(); }
+      while (encoder.encodeQueueSize > 4 && !failure && !job.cancelled) await new Promise((r) => setTimeout(r, 4));
+      if (job.onProgress) job.onProgress(i + 1, tl.n);
+      if (performance.now() - lastYield > 40) { await yieldTask(); lastYield = performance.now(); }
+    }
+    await encoder.flush();
+    if (failure) throw failure;
+    if (job.cancelled) throw new Error(VIDEO_CANCELLED);
+    if (samples.length !== tl.n) throw new Error(`인코더가 ${tl.n}프레임 중 ${samples.length}프레임만 돌려주었습니다.`);
+    const parts = Mp4Mux.mux({ width: o.width, height: o.height, fps: o.fps, description: desc, samples });
+    const blob = new Blob(parts, { type: 'video/mp4' });
+    return { blob, frames: tl.n, duration: tl.n / o.fps, codec: cfg.codec, width: o.width, height: o.height, fps: o.fps };
+  } finally {
+    try { if (encoder && encoder.state !== 'closed') encoder.close(); } catch { /* closed */ }
+    if (xr) xr.dispose();
+    if (!tab.closed) {
+      ex.t = was.t;
+      applyExplode(tab);
+      for (const p of was.sel) if (tab.parts.includes(p)) tab.selection.add(p);
+      if (was.hover && tab.parts.includes(was.hover)) tab.hover = was.hover;
+      for (const p of new Set([...was.sel, was.hover].filter(Boolean))) if (tab.parts.includes(p)) applyPart(tab, p);
+      requestRender();
+    }
+  }
+}
+const VIDEO_CANCELLED = '영상 만들기를 취소했습니다.';
+/** save a finished video: the local server writes it (dir, name). The job's cancel aborts the upload (the server then
+ *  drops its temporary file) */
+async function saveVideoBlob(blob, dir, name, overwrite, job) {
+  let r;
+  try {
+    r = await fetch('/api/save/video', { method: 'POST', cache: 'no-store', body: blob, signal: job && job.ac.signal,
+      headers: { 'X-StepViewer': '1', 'Content-Type': 'application/octet-stream', 'X-Save-Dir': encodeURIComponent(dir), 'X-Save-Name': encodeURIComponent(name), ...(overwrite ? { 'X-Overwrite': '1' } : {}) } });
+  } catch (e) { if (job && job.cancelled) throw new Error(VIDEO_CANCELLED); throw e; }
+  return r.json();
+}
+/** web: write the video through the file handle the user picked; a cancel aborts the write (nothing is kept) */
+async function saveVideoWeb(blob, handle, job) {
+  if (job.cancelled) throw new Error(VIDEO_CANCELLED);
+  const w = await handle.createWritable();
+  const stop = () => { w.abort().catch(() => {}); };
+  job.ac.signal.addEventListener('abort', stop);
+  try {
+    if (job.cancelled) throw new Error(VIDEO_CANCELLED);
+    await w.write(blob);
+    if (job.cancelled) throw new Error(VIDEO_CANCELLED);
+    await w.close();
+  } catch (e) {
+    try { await w.abort(); } catch { /* closed or aborted */ }
+    throw job.cancelled ? new Error(VIDEO_CANCELLED) : e;
+  } finally { job.ac.signal.removeEventListener('abort', stop); }
+}
+/** a video job: from checking where it goes to having saved it, one at a time. While it runs the window is covered
+ *  (the dialog, or a busy cover when automation started it) and everything that would change the tab is refused:
+ *  commands, files opened or dropped, keys (Esc cancels) */
+function beginVideoJob(tab, onProgress = null) {
+  if (videoJob) throw new Error('이미 영상을 만들고 있습니다.');
+  const busy = videoBlock(tab);
+  if (busy) throw new Error(busy);
+  // a part or handle being dragged ends where it is now (its pointer is captured: the cover would not stop it), and the
+  // press is no click any more
+  if (placeReady) endDrags();
+  down = null; clearTimeout(longPressTimer);
+  const job = videoJob = { tab, cancelled: false, onProgress, ac: new AbortController() };
+  syncVideoBusy();
+  return job;
+}
+function endVideoJob(job) {
+  if (videoJob !== job) return;
+  videoJob = null;
+  syncVideoBusy();
+  for (const [list, group, into] of videoOpenLater.splice(0)) openServerFiles(list, group, into && !into.closed ? into : null); // files sent meanwhile
+}
+/** cancel a job (by default the one running): its encoding stops, its upload is aborted */
+function cancelVideo(job = videoJob) { if (job && !job.cancelled) { job.cancelled = true; job.ac.abort(); } }
+/** why the tab's video cannot be made now ('' when it can): parts still being added or placed would change the model
+ *  while it is filmed (their files are read in the background) */
+function videoBlock(tab) {
+  if (tab.imports) return '부품을 추가하는 중입니다. 다 불러온 뒤 다시 시도하세요.';
+  if (placeReady && place.placing && place.placing.tab === tab) return '추가한 부품의 위치를 먼저 정하세요 (클릭: 놓기, Esc: 취소).';
+  return explodeBlock(tab);
+}
+/** the cover while a job runs without the dialog (automation) */
+function syncVideoBusy() {
+  const show = !!videoJob && $('videoDlg').classList.contains('hidden');
+  $('videoBusy').classList.toggle('hidden', !show);
+  if (show) $('videoBusyText').textContent = `${videoJob.tab.name}: 분해도 영상을 만드는 중… (Esc: 취소)`;
+}
+/** encode only (tests): -> the video */
+async function runVideoJob(tab, o, onProgress) {
+  const job = beginVideoJob(tab, onProgress);
+  try { return await encodeExplodeVideo(tab, o, job); } finally { endVideoJob(job); }
+}
+
+// ---- the dialog
+function vidMsg(text, kind = '') { const m = $('vidMsg'); m.textContent = text; m.classList.toggle('err', kind === 'err'); m.classList.toggle('ok', kind === 'ok'); }
+function dialogVideoOptions() {
+  const [width, height] = VIDEO_SIZES[$('vidSize').value];
+  return videoOptions({ width, height, fps: Number($('vidFps').value), camera: $('vidCam').value, orbit: Number($('vidOrbit').value || 0),
+    hold: Number($('vidHold').value || 0), roundTrip: $('vidRound').checked });
+}
+function syncVideoInfo() {
+  const tab = active;
+  if (!tab || !tab.explode) return;
+  try {
+    const o = dialogVideoOptions(), tl = videoTimeline(EX.duration(tab.explode.steps), o);
+    $('vidInfo').textContent = `${tab.name} · 분해도 ${tab.explode.steps.length}단계 · 영상 ${fmt(tl.n / o.fps, 1)}초, ${tl.n}프레임 (${o.width}×${o.height}, ${o.fps} fps)`;
+  } catch (e) { $('vidInfo').textContent = e.message; }
+}
+async function openVideoDialog() {
+  const tab = active;
+  if (!tab || tab.loading) return;
+  if (!tab.explode || !tab.explode.steps.length) { toast('먼저 분해도 단계를 추가하세요.'); return; }
+  const why = videoBlock(tab);
+  if (why) { toast(why, true); return; }
+  for (const [id, k] of [['vidSize', 'sv.vidSize'], ['vidFps', 'sv.vidFps'], ['vidCam', 'sv.vidCam']]) { const v = lsGet(k); if (v && [...$(id).options].some((x) => x.value === v)) $(id).value = v; }
+  const base = (tab.name || 'model').replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'model';
+  $('vidName').value = `${base}_분해도.mp4`;
+  $('vidDirRow').classList.toggle('hidden', !LOCAL_SERVER);
+  $('vidWebNote').classList.toggle('hidden', LOCAL_SERVER);
+  $('vidProg').classList.add('hidden');
+  vidMsg('');
+  $('btnVidCreate').disabled = false;
+  $('btnVidClose').textContent = '닫기';
+  syncVideoInfo();
+  if (LOCAL_SERVER) { // filled before the dialog shows (nothing typed into it can be overwritten afterwards)
+    let dir = lsGet('sv.vidDir') || tab.srcDir || '';
+    if (!dir) { try { dir = (await (await saveFetch('/api/save/defaults')).json()).dir || ''; } catch { /* ignore */ } }
+    $('vidDir').value = dir;
+  }
+  if (active !== tab || videoJob) return; // (changed while it asked)
+  $('videoDlg').classList.remove('hidden');
+}
+function closeVideoDialog() { if (videoJob) { cancelVideo(); return; } $('videoDlg').classList.add('hidden'); }
+async function createVideo() {
+  const tab = active;
+  if (!tab || videoJob) return;
+  let o, name = $('vidName').value.trim(), dir = '';
+  try { o = dialogVideoOptions(); } catch (e) { vidMsg(e.message, 'err'); return; }
+  if (!name) { vidMsg('파일 이름을 입력하세요.', 'err'); return; }
+  if (!/\.mp4$/i.test(name)) name += '.mp4';
+  if (/[\\/:*?"<>|]/.test(name)) { vidMsg('파일 이름에 \\ / : * ? " < > | 는 쓸 수 없습니다.', 'err'); return; }
+  if (LOCAL_SERVER) {
+    dir = $('vidDir').value.trim();
+    if (!dir) { vidMsg('저장 폴더를 입력하거나 찾아보기로 고르세요.', 'err'); return; }
+  }
+  let handle = null;
+  if (!LOCAL_SERVER && window.showSaveFilePicker) { // (needs the click: before anything is awaited)
+    try { handle = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: 'MP4', accept: { 'video/mp4': ['.mp4'] } }] }); } catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  if (videoJob || active !== tab) return;
+  let job;
+  try { job = beginVideoJob(tab, (i, n) => { $('vidProg').value = i / n; vidMsg(`영상을 만드는 중… ${i} / ${n} 프레임`); }); } catch (e) { vidMsg(e.message, 'err'); return; }
+  $('btnVidCreate').disabled = true;
+  $('btnVidClose').textContent = '취소';
+  const t0 = performance.now();
+  try {
+    let overwrite = false;
+    if (LOCAL_SERVER) { // where it goes is settled before the work (asking about an existing file afterwards would waste it)
+      let c;
+      try { c = await (await saveFetch('/api/save/video-check', { method: 'POST', body: JSON.stringify({ dir, name }), signal: job.ac.signal })).json(); }
+      catch (e) { throw new Error(job.cancelled ? VIDEO_CANCELLED : `저장 위치를 확인하지 못했습니다: ${e.message || e}`); }
+      if (c.error) throw new Error(c.error);
+      if (c.exists) { if (!window.confirm(`${name} 파일이 이미 있습니다. 덮어쓸까요?`)) throw new Error('저장을 취소했습니다.'); overwrite = true; }
+    }
+    lsSet('sv.vidSize', $('vidSize').value); lsSet('sv.vidFps', $('vidFps').value); lsSet('sv.vidCam', $('vidCam').value);
+    $('vidProg').classList.remove('hidden');
+    $('vidProg').value = 0;
+    vidMsg('영상을 만드는 중…');
+    const v = await encodeExplodeVideo(tab, o, job);
+    vidMsg('저장하는 중…');
+    let where = name;
+    if (LOCAL_SERVER) {
+      const r = await saveVideoBlob(v.blob, dir, name, overwrite, job);
+      if (!r.ok) throw new Error(r.error || '저장하지 못했습니다.');
+      lsSet('sv.vidDir', dir);
+      where = r.path;
+    } else if (handle) await saveVideoWeb(v.blob, handle, job);
+    else {
+      if (job.cancelled) throw new Error(VIDEO_CANCELLED);
+      const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(v.blob), download: name });
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    }
+    $('vidProg').value = 1;
+    vidMsg(`저장했습니다: ${where} (${fmt(v.duration, 1)}초, ${v.blob.size >= 1048576 ? `${(v.blob.size / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(v.blob.size / 1024))} KB`}, ${fmt((performance.now() - t0) / 1000, 1)}초 걸림)`, 'ok');
+    toast(`분해도 영상을 저장했습니다: ${where}`);
+  } catch (e) {
+    vidMsg(e.message || String(e), 'err');
+  } finally {
+    endVideoJob(job);
+    $('btnVidCreate').disabled = false;
+    $('btnVidClose').textContent = '닫기';
+  }
+}
+$('btnExVideo').onclick = openVideoDialog;
+$('btnVideoBusyCancel').onclick = () => cancelVideo();
+$('btnVidCreate').onclick = createVideo;
+$('btnVidClose').onclick = closeVideoDialog;
+for (const id of ['vidSize', 'vidFps', 'vidCam', 'vidOrbit', 'vidHold', 'vidRound']) $(id).addEventListener('input', syncVideoInfo);
+$('vidName').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); createVideo(); } });
+$('btnVidBrowse').onclick = async () => {
+  $('btnVidBrowse').disabled = true;
+  vidMsg('폴더 선택 창을 여는 중…');
+  try {
+    const r = await (await saveFetch('/api/save/pick-folder', { method: 'POST', body: JSON.stringify({ initial: $('vidDir').value.trim() }) })).json();
+    if (r.path) $('vidDir').value = r.path;
+    vidMsg('');
+  } catch (e) { vidMsg(`폴더 선택 창을 열지 못했습니다: ${e.message || e}`, 'err'); }
+  finally { $('btnVidBrowse').disabled = false; }
+};
+
 // ---------------------------------------------------------------- keyboard
 window.addEventListener('keydown', (e) => {
+  if (videoJob) { if (e.key === 'Escape') cancelVideo(); e.preventDefault(); return; } // making a video: only Esc (cancel)
+  if (e.key === 'Escape' && !$('videoDlg').classList.contains('hidden')) { e.preventDefault(); closeVideoDialog(); return; }
   if (e.key === 'Escape' && !$('dxfDlg').classList.contains('hidden')) { e.preventDefault(); closeDxfDialog(); return; }
   if (e.key === 'Escape' && $('topExtra').classList.contains('open')) { closeMore(); return; }
   if (e.key === 'Escape' && document.body.classList.contains('drawer-open')) { setDrawer(false); return; }
@@ -4906,6 +5302,7 @@ window.addEventListener('keydown', (e) => {
  *  @param group true for a pick (open dialog, MCP): files picked together with an assembly/URDF only serve as its
  *  references, like a drop. false (command line, Explorer "Open"): every file gets its own tab, as before. */
 function openServerFiles(list, group = true, into = null) {
+  if (videoJob) { videoOpenLater.push([list, group, into]); toast('영상을 다 만든 뒤에 파일을 엽니다.'); return []; } // (Explorer, command line)
   const hasUrdf = group && list.some((f) => isUrdf(f.name)), hasAsm = group && list.some((f) => isAsm(f.name));
   const isRef = (f) => (hasUrdf && MESH_REF.test(f.name)) || (hasAsm && !isAsm(f.name) && !isUrdf(f.name) && !MESH_REF.test(f.name));
   const refs = list.filter(isRef).length;
@@ -5221,6 +5618,7 @@ function cmdTab(sel, needReady = true) {
   else t = tabs.find((x) => x.name === sel) || tabs.find((x) => x.name.toLowerCase() === String(sel).toLowerCase());
   if (!t) throw new Error(none ? '열린 탭이 없습니다.' : `탭을 찾을 수 없습니다: ${sel}`);
   if (needReady && t.loading) throw new Error(`${t.name}: 아직 불러오는 중입니다.`);
+  if (videoJob && t !== active) throw new Error('영상을 만드는 동안에는 다른 탭으로 바꿀 수 없습니다.');
   if (t !== active) activateTab(t);
   return t;
 }
@@ -5273,6 +5671,7 @@ function screenshot(t, max) {
   return { png: c.toDataURL('image/png').split(',')[1], width: c.width, height: c.height, tab: t.name };
 }
 async function runCommand(cmd, a, run = { cancelled: false, onCancel: [] }) {
+  if (videoJob && cmd !== 'status' && cmd !== 'screenshot') throw new Error('영상을 만드는 중입니다. 끝나거나 취소된 뒤 다시 시도하세요.');
   const since = performance.now();
   const messages = () => toastLog.filter((m) => m.t >= since).map((m) => (m.err ? '⚠ ' : '') + m.msg);
   switch (cmd) {
@@ -5358,6 +5757,30 @@ async function runCommand(cmd, a, run = { cancelled: false, onCancel: [] }) {
       const want = a.at === 'start' ? 0 : a.at === 'end' ? total : a.time_s;
       if (!setExplodeTime(t, want)) throw new Error(explodeBlock(t) || '분해 시간을 바꿀 수 없습니다.');
       return explodeOut(t);
+    }
+    case 'video': {
+      if (!LOCAL_SERVER) throw new Error('웹 버전에서는 파일로 저장할 수 없습니다.');
+      const t = cmdTab(a.tab);
+      const m = /^(.*)[\\/]([^\\/]+)$/.exec(typeof a.path === 'string' ? a.path.trim() : '');
+      if (!m) throw new Error('path: 저장할 .mp4 파일의 전체 경로가 필요합니다 (예: C:\\Users\\me\\Videos\\jig.mp4).');
+      const dir = /^[A-Za-z]:$/.test(m[1]) ? m[1] + '\\' : m[1] || '/', name = m[2];
+      const o = videoOptions({ width: a.width, height: a.height, fps: a.fps, camera: a.camera, orbit: a.orbit_deg, hold: a.hold_s, roundTrip: a.round_trip });
+      const job = beginVideoJob(t, (i, n) => { $('videoBusyProg').value = i / n; });
+      run.onCancel.push(() => cancelVideo(job)); // the caller gave up: this video stops (checking, encoding or saving)
+      const t0 = performance.now();
+      try {
+        let c;
+        try { c = await (await saveFetch('/api/save/video-check', { method: 'POST', body: JSON.stringify({ dir, name }), signal: job.ac.signal })).json(); }
+        catch (e) { throw new Error(job.cancelled ? VIDEO_CANCELLED : e.message || String(e)); }
+        if (c.error) throw new Error(c.error);
+        if (c.exists && !a.overwrite) throw new Error(`이미 있는 파일입니다: ${c.path} (덮어쓰려면 overwrite: true)`);
+        $('videoBusyProg').value = 0;
+        const v = await encodeExplodeVideo(t, o, job);
+        const r = await saveVideoBlob(v.blob, dir, name, !!a.overwrite, job);
+        if (!r.ok) throw new Error(r.error || '저장하지 못했습니다.');
+        return { path: r.path, bytes: r.bytes, frames: v.frames, duration_s: r3(v.duration), width: v.width, height: v.height, fps: v.fps, codec: v.codec,
+          took_s: r3((performance.now() - t0) / 1000) };
+      } finally { endVideoJob(job); }
     }
     case 'joints': {
       const t = cmdTab(a.tab);
@@ -5645,7 +6068,8 @@ window.__sv = {
   get tabs() { return tabs; }, get active() { return active; }, THREE, renderer, controls, setView, setMode, selectParts, pick, pool,
   // exploded view and the automation commands (MCP tools) as the page runs them
   explode: { add: addExplodeStep, setTime: setExplodeTime, play: playExplode, stop: stopExplode, state: exState, toggle: toggleExplodePanel, visibleBox, reachOf },
-  runCommand: (cmd, args) => runCommand(cmd, args || {}),
+  runCommand: (cmd, args, run) => runCommand(cmd, args || {}, run),
+  video: { options: videoOptions, timeline: videoTimeline, run: runVideoJob, cancel: cancelVideo, open: openVideoDialog, begin: beginVideoJob, end: endVideoJob, saveWeb: saveVideoWeb, get job() { return videoJob; } },
   get mode() { return mode; },
   loadUrl: (url, name) => loadBuffer(name || url.split('/').pop(), async () => (await fetch(url)).arrayBuffer(), 0),
   stats: () => ({ fps, lastRenderMs, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, tabs: tabs.length,

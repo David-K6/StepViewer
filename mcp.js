@@ -83,6 +83,27 @@ const TOOLS = [
     cmd: 'explode_time',
   },
   {
+    name: 'export_video',
+    description: 'Save the exploded-view plan of a tab as an MP4 video (H.264): it holds assembled, explodes, holds exploded (and with round_trip assembles again), rendered frame by frame at a fixed size and frame rate. The camera is fitted around everything the video shows (camera "fit", default) or kept as the view is now ("current"), and can turn orbit_deg degrees about the view\'s up axis. Measurements, sections and handles are not in the video. Needs a plan (set_explode_plan) and no section. Returns the file path, size, frames and duration.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: TAB,
+        path: { type: 'string', description: 'Absolute path of the .mp4 file to write (its folder must exist)' },
+        overwrite: { type: 'boolean', description: 'Replace an existing file (default false: an existing file is an error)' },
+        width: { type: 'integer', minimum: 64, maximum: 4096, description: 'Even number of pixels (default 1920)' },
+        height: { type: 'integer', minimum: 64, maximum: 4096, description: 'Even number of pixels (default 1080)' },
+        fps: { type: 'integer', enum: [24, 25, 30, 50, 60], description: 'Default 30' },
+        camera: { type: 'string', enum: ['fit', 'current'] },
+        orbit_deg: { type: 'number', description: 'Degrees the camera turns over the video (default 0)' },
+        hold_s: { type: 'number', minimum: 0, maximum: 60, description: 'Seconds held assembled at the start and exploded at the end (default 0.5)' },
+        round_trip: { type: 'boolean', description: 'Assemble again after exploding (default false)' },
+      },
+      required: ['path'],
+    },
+    cmd: 'video', timeout: 1800000,
+  },
+  {
     name: 'get_joints',
     description: 'Joints of a URDF robot tab: type, current value, URDF limits and the usable range (deg for revolute/continuous, mm for prismatic), home value, parent/child link, axis, mimic relation.',
     inputSchema: { type: 'object', properties: { tab: TAB } },
@@ -180,7 +201,7 @@ function invalid(schema, v, at) {
 
 const INSTRUCTIONS = 'StepViewer shows CAD models (STEP, SolidWorks, Parasolid, URDF robots, STL/OBJ) in a window on this PC. '
   + 'Start with viewer_status or open_files (absolute paths). Units are mm and degrees. For URDF robots use get_joints, then set_joints; '
-  + 'for an exploded view use get_tree / get_model, then set_explode_plan and set_explode_time; '
+  + 'for an exploded view use get_tree / get_model, then set_explode_plan and set_explode_time (export_video saves it as MP4); '
   + 'check the result with screenshot. Commands act on the window the user used last.';
 
 module.exports = function runMcp(ctx) {

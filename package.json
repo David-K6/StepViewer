@@ -18,7 +18,8 @@
     "urdftest": "node scripts/urdftest.js",
     "mcptest": "node scripts/mcptest.js",
     "placetest": "node scripts/placetest.js",
-    "explodetest": "node scripts/explodetest.js"
+    "explodetest": "node scripts/explodetest.js",
+    "videotest": "node scripts/videotest.js"
   },
   "keywords": [],
   "author": "",
