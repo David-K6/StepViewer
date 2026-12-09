@@ -3,6 +3,7 @@ import { OrbitControls } from 'three/addons/OrbitControls.js';
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/CSS2DRenderer.js';
 import { TransformControls } from 'three/addons/TransformControls.js';
 import { computeBoundsTree, disposeBoundsTree, acceleratedRaycast, INTERSECTED, NOT_INTERSECTED } from 'three-mesh-bvh';
+import * as Collide from './collide.mjs';
 
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
 THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
@@ -834,6 +835,7 @@ function modelBoxChanged(tab) {
 }
 function partsMoved(tab, moved) {
   const ms = new Set(moved);
+  if (explodeOpen && tab === active) { syncExplodeCheck(); scheduleExplodeCheck(tab); } // geometry moved: check again
   modelBoxChanged(tab);
   updatePartEdges(tab, moved);
   // picked faces / edges / vertices of a moved part are stale, and so are measurements on it
@@ -1055,6 +1057,7 @@ function refreshParts(tab, list = tab.parts) {
   }
   tab.edgeDirty = true;
   if (placeReady && tab === active) syncPlaceUI(); // visibility / opacity decide which parts can be placed
+  if (explodeOpen && tab === active) { syncExplodeCheck(); scheduleExplodeCheck(tab); } // shown parts take part in the check
   requestRender();
 }
 
@@ -4693,7 +4696,9 @@ function renderExplodePanel() {
       row.dataset.i = String(i);
       row.innerHTML = `<div class="ex1"><span class="exn">${i + 1}</span>`
         + '<span class="exname" title="이름 클릭: 이 단계의 부품 선택"></span>'
-        + '<div class="row-btns"><button class="btn sm" data-act="parts" title="이 단계의 부품을 지금 선택한 부품으로 바꾸기">⟳</button>'
+        + '<div class="row-btns"><button class="btn sm exwarn hidden" data-act="warn"></button>'
+        + '<button class="btn sm" data-act="dirs" title="갈 수 있는 방향 찾기: 축과 둥근 면(볼트·축·베어링)의 축 방향으로 움직여 보고 부딪히는지 알려 줍니다">🧭</button>'
+        + '<button class="btn sm" data-act="parts" title="이 단계의 부품을 지금 선택한 부품으로 바꾸기">⟳</button>'
         + '<button class="btn sm" data-act="del" title="단계 지우기">✕</button></div></div>'
         + `<div class="ex2"><select class="exdir" aria-label="방향">${EX_DIRS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select>`
         + '<label title="이동 거리 (mm, 음수: 반대 방향)">거리<input type="number" step="1" data-k="dist"></label>'
@@ -4707,6 +4712,8 @@ function renderExplodePanel() {
   el.querySelectorAll('.exrow').forEach((row, i) => fillExplodeRow(tab, row, ex.steps[i]));
   if (!ex.steps.length) el.innerHTML = '<div class="hint">부품을 선택하고(트리에서 조립품을 고르면 통째로) ＋ 선택 부품으로 단계를 추가하세요. 단계마다 방향·거리(mm)·시작·길이(초)를 정합니다.</div>';
   syncExplodeTime();
+  syncExplodeCheck();
+  scheduleExplodeCheck(tab);
 }
 const exNum = (v) => String(Math.round(v * 1000) / 1000 || 0);
 /** what a value in the panel was typed against: the tab and its plan revision */
@@ -4716,6 +4723,8 @@ const exRev = (tab) => `${tab.id}:${exState(tab).rev || 0}`;
  *  A box being typed in keeps its text unless the plan changed from elsewhere meanwhile (undo, automation). */
 function fillExplodeRow(tab, row, s) {
   const rev = exRev(tab);
+  const sug = row.querySelector('.exsug');
+  if (sug && row.dataset.sugState !== exStateKey(tab)) sug.remove(); // found for the plan or the model as it was
   row.querySelector('.exname').textContent = `${s.name || '부품'} · 부품 ${liveParts(tab, s).length}개`;
   const ax = row.dataset.custom ? 'custom' : EX.axisName(s.dir) || 'custom';
   row.querySelector('.exdir').value = ax;
@@ -4814,6 +4823,16 @@ $('exList').addEventListener('click', (e) => {
   const r = exStepOf(e.target);
   if (!r || !r.s) return;
   const b = e.target.closest('button');
+  if (b && b.classList.contains('exdirc')) {
+    editExplodeStep(r, { dir: JSON.parse(b.dataset.dir), dist: Math.abs(r.s.dist) });
+    return;
+  }
+  if (b && b.dataset.act === 'warn') {
+    const k = Number(r.row.dataset.wk || 0);
+    if (showExplodeIssue(r.tab, r.i, k)) r.row.dataset.wk = String(k + 1);
+    return;
+  }
+  if (b && b.dataset.act === 'dirs') { showExplodeDirections(r); return; }
   if (e.target.classList.contains('exname')) {
     const list = liveParts(r.tab, r.s);
     selectParts(list);
@@ -4828,6 +4847,200 @@ $('exList').addEventListener('click', (e) => {
     editExplodeStep(r, { parts: list, name: explodeGroupName(r.tab, list) });
   }
 });
+
+// ---------------------------------------------------------------- exploded view: collision checks (간섭 검사)
+// The geometry is in collide.mjs. While the panel is open the plan is checked in the background, and again whenever
+// the plan, which parts are shown or where their geometry is changes. A step that runs a part into another gets ⚠
+// (click: that moment, both parts selected). 🧭 on a step tries the six axes and the axes of round faces (bolts,
+// shafts, bearings) and says which ways its parts can go free. Hidden parts take no part (they are not in the
+// picture either). A check reads the geometry where it is assembled and changes nothing.
+const EX_GAP = 0.01; // mm: faces this close touch
+/** gap: faces closer than this touch. lateral: an overlap narrower than this (seen along the motion) is the
+ *  tessellation, not a collision - about the chord error of a normal-quality STEP tessellation */
+function exCheckOpts(tab, o = {}) {
+  const gap = o.gap ?? EX_GAP;
+  return { gap, lateral: o.lateral ?? Math.max(2 * gap, 1e-3 * tab.diag) };
+}
+/** what a result depends on: the plan, which parts are shown and where their geometry is */
+function exStateKey(tab) {
+  let h = tab.parts.length;
+  for (const p of tab.parts) h = (Math.imul(h, 31) + (p.visible ? 1 : 2) + p.mesh.geometry.getAttribute('position').version * 4) >>> 0;
+  return `${exState(tab).rev || 0}|${h}`;
+}
+function exBodies(parts) {
+  const m = new Map();
+  for (const p of parts) if (p.visible) m.set(p, Collide.makeBody(p, p.mesh.geometry, p.box));
+  return m;
+}
+/** check tab's plan (or join the check of the same state and options) -> the job; job.promise: the result, or null
+ *  when it stopped (the plan or the model changed meanwhile, the tab closed, cancelled). The panel shows checks with
+ *  the default tolerances (ex.check); one with other tolerances (automation) is kept apart (ex.checkOther). */
+function runExplodeCheck(tab, o = {}) {
+  const ex = exState(tab), state = exStateKey(tab), opts = exCheckOpts(tab, o), ok = `${opts.gap}|${opts.lateral}`;
+  const d = exCheckOpts(tab), slot = ok === `${d.gap}|${d.lateral}` ? 'check' : 'checkOther', c = ex[slot];
+  if (c && c.state === state && c.optKey === ok && !c.error) return c;
+  if (c && !c.done) c.cancelled = true;
+  const job = { state, optKey: ok, opts, cancelled: false, done: false, progress: 0, result: null, error: '' };
+  ex[slot] = job;
+  job.promise = (async () => {
+    await null; // the caller holds the job before it runs
+    const steps = ex.steps.slice(), bodies = exBodies(tab.parts), t0 = performance.now();
+    const r = await Collide.checkPlan(bodies, steps, EX.progress, { ...opts,
+      shouldStop: () => job.cancelled || tab.closed || exStateKey(tab) !== state,
+      onProgress: (d, n) => { job.progress = n ? d / n : 1; if (active === tab && slot === 'check') syncExplodeCheck(); } });
+    if (r.stopped || job.cancelled || tab.closed || exStateKey(tab) !== state) return null; // (a quick check may not have looked)
+    const bySteps = steps.map(() => []);
+    for (const i of r.issues) bySteps[i.step].push(i);
+    for (const l of bySteps) l.sort((a, b) => a.t - b.t);
+    return (job.result = { steps, bySteps, pairs: r.pairs, parts: bodies.size, ms: performance.now() - t0, opts });
+  })().catch((e) => { console.error(e); job.error = e.message || String(e); return null; }).finally(() => {
+    job.done = true;
+    if (ex[slot] === job && !job.result && !job.error) ex[slot] = null; // stopped: nothing to show, may run again
+    if (active === tab && !tab.closed && slot === 'check') { syncExplodeCheck(); scheduleExplodeCheck(tab); }
+  });
+  return job;
+}
+var exCheckTimer = 0; // eslint-disable-line no-var
+/** the panel is open: check the plan as it is now, unless that is done or being done */
+function scheduleExplodeCheck(tab = active) {
+  if (!explodeOpen || !tab || tab !== active || tab.loading || tab.closed || !tab.explode || !tab.explode.steps.length) return;
+  const c = tab.explode.check;
+  if (c && (!c.done || c.state === exStateKey(tab))) return;
+  clearTimeout(exCheckTimer);
+  exCheckTimer = setTimeout(() => {
+    const c2 = tab.explode.check;
+    if (active === tab && explodeOpen && !tab.closed && !videoJob && (!c2 || (c2.done && c2.state !== exStateKey(tab)))) runExplodeCheck(tab);
+  }, 300);
+}
+/** the result of the check of the plan as it is now (null: none yet, or out of date) */
+function exCheckNow(tab) {
+  const c = tab && tab.explode && tab.explode.check;
+  return c && c.result && c.state === exStateKey(tab) ? c.result : null;
+}
+/** "base, magnets ×3, cap" (at most max names, then how many more) */
+function partNames(list, max = 4) {
+  const count = new Map();
+  for (const p of list) count.set(p.name, (count.get(p.name) || 0) + 1);
+  const all = [...count].map(([k, c]) => (c > 1 ? `${k} ×${c}` : k));
+  return all.length > max ? `${all.slice(0, max).join(', ')} 외 ${all.length - max}` : all.join(', ');
+}
+function syncExplodeCheck() {
+  const tab = active, el = $('exCheck');
+  if (!explodeOpen || !tab || !tab.explode || tab.loading) return;
+  const ex = tab.explode, c = ex.check, r = exCheckNow(tab);
+  let txt = '', cls = '';
+  if (!ex.steps.length) txt = '';
+  else if (r) {
+    const bad = r.bySteps.filter((l) => l.some((i) => i.kind === 'collision')).length, uns = r.bySteps.some((l) => l.some((i) => i.kind !== 'collision'));
+    if (bad) { txt = `⚠ ${bad}개 단계에서 부품이 다른 부품에 부딪힙니다. ⚠를 누르면 그 순간을 보여 줍니다.`; cls = 'bad'; }
+    else if (uns) { txt = '? 형상이 복잡해 끝까지 확인하지 못한 단계가 있습니다.'; cls = 'warn'; }
+    else { txt = `✓ 간섭 없음 (보이는 부품 ${r.parts}개, ${fmt(r.ms / 1000, 1)} s)`; cls = 'ok'; }
+  } else if (c && c.error) { txt = `간섭 검사 실패: ${c.error}`; cls = 'bad'; }
+  else if (c && !c.done) txt = `간섭 검사 중… ${Math.round(c.progress * 100)}%`;
+  else txt = '간섭 검사 대기 중…';
+  el.textContent = txt;
+  el.className = `excheck ${cls}`;
+  el.classList.toggle('hidden', !txt);
+  const state = exStateKey(tab);
+  $('exList').querySelectorAll('.exrow').forEach((row) => {
+    const sug = row.querySelector('.exsug');
+    if (sug && row.dataset.sugState !== state) sug.remove(); // directions found for the plan or the model as it was
+    const l = r ? r.bySteps[Number(row.dataset.i)] || [] : [], b = row.querySelector('[data-act="warn"]');
+    const col = l.filter((i) => i.kind === 'collision');
+    b.classList.toggle('hidden', !l.length);
+    row.classList.toggle('collide', !!col.length);
+    if (!l.length) return;
+    const obs = [...new Set(l.map((i) => i.obstacle))];
+    b.textContent = col.length ? `⚠ ${obs.length}` : '?';
+    b.title = col.length ? `부딪힘: ${partNames(obs)} (누르면 그 순간을 보여 줍니다)` : '끝까지 확인하지 못했습니다 (누르면 그 위치)';
+  });
+}
+/** step i's k-th issue: that time, the two parts selected */
+function showExplodeIssue(tab, i, k = 0) {
+  const r = exCheckNow(tab), l = r && r.bySteps[i];
+  if (!l || !l.length) return null;
+  const is = l[k % l.length];
+  stopExplode(tab);
+  setExplodeTime(tab, is.t);
+  selectParts([is.mover, is.obstacle].filter((p) => tab.parts.includes(p)));
+  const n = l.length > 1 ? ` (${(k % l.length) + 1}/${l.length}, 다시 누르면 다음)` : '';
+  toast(is.kind === 'collision' ? `${i + 1}단계: ${is.mover.name}이(가) ${fmt(is.t, 2)} s에 ${is.obstacle.name}에 부딪힙니다${n}`
+    : `${i + 1}단계: ${is.mover.name} ↔ ${is.obstacle.name}, ${fmt(is.t, 2)} s부터는 확인하지 못했습니다${n}`, is.kind === 'collision');
+  return is;
+}
+
+/** directions of round faces of parts (bolts, shafts, holes, bearings) that are not along X, Y or Z (those are
+ *  tried anyway): at most max, the most surface first; the larger component positive */
+function cylinderAxes(tab, parts, max = 3) {
+  const found = [], near = Math.cos(THREE.MathUtils.degToRad(1)), pt = new THREE.Vector3();
+  let faces = 0;
+  for (const p of parts) {
+    const g = p.mesh.geometry;
+    if (!p.faceFirst || !g.getAttribute('normal') || !g.getIndex()) continue;
+    const pos = g.getAttribute('position').array, idx = g.getIndex().array;
+    for (let f = 0; f < p.faceFirst.length && faces < 4000; f++, faces++) {
+      const tri = p.faceFirst[f];
+      pt.fromArray(pos, idx[tri * 3] * 3);
+      const c = fitCylinderFace(tab, { part: p, tri, point: pt });
+      if (!c) continue;
+      const a = c.normal.clone().normalize();
+      if (Math.max(Math.abs(a.x), Math.abs(a.y), Math.abs(a.z)) > near) continue;
+      const big = [a.x, a.y, a.z].reduce((m, v) => (Math.abs(v) > Math.abs(m) ? v : m), 0);
+      if (big < 0) a.negate();
+      const w = c.radius * Math.max(c.length, 1e-6), same = found.find((q) => Math.abs(q.dir.dot(a)) > near);
+      if (same) same.w += w; else found.push({ dir: a, w, r: c.radius });
+    }
+  }
+  return found.sort((x, y) => y.w - x.w).slice(0, max);
+}
+/** how far parts can go free from where they are at time `at` of the plan, up to dist, along the six axes, the
+ *  axes of their round faces and `extra` (unit vectors) -> [{ dir, axis?, source, radius?, travel, free, blocker,
+ *  unsure }] best first, or null when stopped */
+async function explodeDirections(tab, parts, dist, at, extra = [], o = {}, shouldStop = () => false) {
+  const opt = { ...exCheckOpts(tab, o), shouldStop };
+  const cands = Object.entries(EX.AXES).map(([k, v]) => ({ dir: v, axis: k, source: 'axis' }));
+  for (const c of cylinderAxes(tab, parts)) {
+    const d = c.dir.toArray();
+    cands.push({ dir: d, source: 'cylinder', radius: c.r }, { dir: d.map((v) => -v || 0), source: 'cylinder', radius: c.r });
+  }
+  for (const d of extra) if (!cands.some((c) => c.dir.every((v, i) => Math.abs(v - d[i]) < 1e-9))) cands.push({ dir: d, source: 'step' });
+  const set = new Set(parts), group = [...exBodies(parts).values()], others = [...exBodies(tab.parts.filter((p) => !set.has(p))).values()];
+  const offs = EX.offsets(exState(tab).steps, at);
+  for (const c of cands) {
+    const r = await Collide.freeTravel(group, others, offs, c.dir, dist, opt);
+    if (!r) return null;
+    Object.assign(c, r);
+  }
+  const rank = (c) => (c.free ? (c.unsure ? 1 : 0) : 2);
+  return cands.map((c, i) => [c, i]).sort(([a, i], [b, j]) => rank(a) - rank(b) || (a.free ? 0 : b.travel - a.travel) || i - j).map(([c]) => c);
+}
+const mmShort = (v) => fmt(v, Math.abs(v) < 1 ? 2 : 1);
+const exDirLabel = (c) => (c.axis ? c.axis.toUpperCase().replace('-', '−') : `${c.source === 'cylinder' ? `원통 축 ⌀${fmt(2 * c.radius, 1)}` : '지금 방향'} (${c.dir.map((v) => fmt(v, 2)).join(', ')})`);
+/** 🧭 of a row: the directions its parts can go, under the row (again: closed) */
+async function showExplodeDirections(r) {
+  const { tab, s, row } = r;
+  const open = row.querySelector('.exsug');
+  if (open) { open.remove(); return; }
+  const box = document.createElement('div');
+  box.className = 'exsug';
+  box.textContent = '갈 수 있는 방향을 찾는 중…';
+  row.appendChild(box);
+  const state = exStateKey(tab), dist = Math.abs(s.dist) || niceMm(tab.diag * 0.2);
+  row.dataset.sugState = state;
+  const motion = s.dir.map((v) => (s.dist < 0 ? -v : v) || 0);
+  const list = await explodeDirections(tab, liveParts(tab, s), dist, s.start, [motion], {}, () => !box.isConnected || exStateKey(tab) !== state);
+  if (!list || !box.isConnected || exStateKey(tab) !== state) { box.remove(); return; } // the plan or the model changed meanwhile
+  box.innerHTML = `<div class="hint">${fmt(dist, 1)} mm 움직일 때 (✓ 부딪히지 않음 · ✗ 처음 부딪히는 부품과 거리):</div>`;
+  for (const c of list) {
+    const b = document.createElement('button');
+    b.className = `btn sm exdirc ${c.free ? 'free' : 'blocked'}`;
+    if (c.dir.every((v, i) => Math.abs(v - motion[i]) < 1e-9)) b.classList.add('cur');
+    b.dataset.dir = JSON.stringify(c.dir);
+    b.textContent = `${exDirLabel(c)} ${c.free ? (c.unsure ? '✓?' : '✓') : `✗ ${c.blocker ? c.blocker.name : ''} ${mmShort(c.travel)} mm`}`;
+    b.title = c.free ? (c.unsure ? '이 방향으로 바꾸기 (형상이 복잡해 끝까지 확인하지 못함)' : '이 방향으로 바꾸기') : `이 방향으로는 ${mmShort(c.travel)} mm 뒤 ${c.blocker ? c.blocker.name : '다른 부품'}에 부딪힙니다 (그래도 바꾸려면 누르기)`;
+    box.appendChild(b);
+  }
+}
 
 // ---------------------------------------------------------------- exploded-view video (영상 만들기)
 // The plan is played frame by frame at a fixed size and frame rate - not in real time - on a renderer of its own
@@ -5637,6 +5850,40 @@ function cmdParts(t, names) {
   if (unknown.length) throw new Error(`없는 부품/링크: ${unknown.join(', ')}`);
   return [...out];
 }
+/** parts by id and model-tree nodes by id (all parts below) -> the parts (s: { parts, nodes }; at: for messages) */
+function cmdGroup(t, s, at) {
+  const byId = new Map(t.parts.map((p) => [p.id, p])), liveNodes = new Map(), list = [];
+  (function walk(n) { liveNodes.set(n.id, n); for (const c of n.children) walk(c); })(t.rootNode);
+  for (const id of s.parts || []) { const p = byId.get(id); if (!p) throw new Error(`${at}: 없는 부품 id ${id} (get_model의 id)`); list.push(p); }
+  for (const id of s.nodes || []) { const n = liveNodes.get(id); if (!n) throw new Error(`${at}: 없는 트리 노드 id ${id} (get_tree의 id)`); list.push(...n.partList); }
+  if (!list.length) throw new Error(`${at}: parts 또는 nodes로 움직일 부품을 지정하세요.`);
+  return [...new Set(list)];
+}
+const r6v = (v) => v.map((x) => Math.round(x * 1e6) / 1e6 || 0);
+/** a check result for automation: per step the parts it runs into (the earliest time each) */
+function explodeCheckOut(t, r) {
+  let total = 0;
+  const steps = r.bySteps.map((l, i) => {
+    const by = new Map();
+    for (const is of l) {
+      let e = by.get(is.obstacle);
+      if (!e) by.set(is.obstacle, (e = { is, movers: new Set() }));
+      e.movers.add(is.mover);
+      if (is.t < e.is.t) e.is = is;
+    }
+    const list = [...by.values()].sort((x, y) => x.is.t - y.is.t).map(({ is, movers }) => ({
+      with_id: is.obstacle.id, with: is.obstacle.name, kind: is.kind, time_s: r3(is.t), at_mm: is.point ? is.point.map(r3) : null,
+      moving_part_ids: [...movers].slice(0, 20).map((p) => p.id), moving_parts: movers.size,
+    }));
+    const col = list.filter((e) => e.kind === 'collision');
+    total += col.length;
+    return { index: i, name: r.steps[i].name, collisions: col.slice(0, 40), ...(col.length > 40 ? { more_collisions: col.length - 40 } : {}),
+      ...(list.length > col.length ? { unchecked: list.filter((e) => e.kind !== 'collision').slice(0, 10) } : {}) };
+  });
+  return { tab: t.name, ok: !total, collisions: total, checked_parts: r.parts, pairs: r.pairs, took_s: r3(r.ms / 1000),
+    clearance_mm: r.opts.gap, overlap_mm: r3(r.opts.lateral), steps,
+    note: 'collisions: per step, each part a moving part runs into (with), when (time_s) and where (at_mm). Faces that only touch or slide are not collisions.' };
+}
 function explodeOut(t) {
   const ex = exState(t);
   return { tab: t.name, time_s: r3(ex.t), duration_s: r3(EX.duration(ex.steps)), exploded: ex.exploded,
@@ -5722,14 +5969,8 @@ async function runCommand(cmd, a, run = { cancelled: false, onCancel: [] }) {
     case 'explode_set': {
       const t = cmdTab(a.tab);
       if (!Array.isArray(a.steps)) throw new Error('steps: 단계 목록이 필요합니다 (빈 목록: 모두 지우기).');
-      const byId = new Map(t.parts.map((p) => [p.id, p]));
-      const liveNodes = new Map();
-      (function walk(n) { liveNodes.set(n.id, n); for (const c of n.children) walk(c); })(t.rootNode);
       const raw = a.steps.map((s, i) => { // everything is checked before the plan changes
-        const at = `steps[${i}]`, list = [];
-        for (const id of s.parts || []) { const p = byId.get(id); if (!p) throw new Error(`${at}: 없는 부품 id ${id} (get_model의 id)`); list.push(p); }
-        for (const id of s.nodes || []) { const n = liveNodes.get(id); if (!n) throw new Error(`${at}: 없는 트리 노드 id ${id} (get_tree의 id)`); list.push(...n.partList); }
-        if (!list.length) throw new Error(`${at}: parts 또는 nodes로 움직일 부품을 지정하세요.`);
+        const at = `steps[${i}]`, list = cmdGroup(t, s, at);
         if (s.axis !== undefined && s.direction !== undefined) throw new Error(`${at}: axis와 direction 중 하나만 지정하세요.`);
         const dir = s.direction !== undefined ? s.direction : s.axis !== undefined ? s.axis : '+z';
         const uniq = [...new Set(list)];
@@ -5748,6 +5989,45 @@ async function runCommand(cmd, a, run = { cancelled: false, onCancel: [] }) {
         if (!ok) warning = explodeBlock(t);
       }
       return { ...explodeOut(t), ...(warning ? { warning } : {}) };
+    }
+    case 'explode_check': {
+      const t = cmdTab(a.tab), ex = exState(t);
+      if (!ex.steps.length) return { tab: t.name, ok: true, collisions: 0, steps: [], note: '분해 단계가 없습니다 (set_explode_plan).' };
+      const o = {};
+      if (a.clearance_mm !== undefined) { if (!(a.clearance_mm >= 0.001 && a.clearance_mm <= 10)) throw new Error('clearance_mm: 0.001 … 10'); o.gap = a.clearance_mm; }
+      if (a.overlap_mm !== undefined) { if (!(a.overlap_mm > 0 && a.overlap_mm <= 100)) throw new Error('overlap_mm: 0 초과 … 100'); o.lateral = a.overlap_mm; }
+      const job = runExplodeCheck(t, o);
+      run.onCancel.push(() => { if (!job.done) job.cancelled = true; });
+      const r = await job.promise;
+      if (!r) throw new Error(job && job.error ? `간섭 검사 실패: ${job.error}` : '검사하는 동안 계획이나 모델(보이는 부품, 배치)이 바뀌어 멈췄습니다. 다시 시도하세요.');
+      return explodeCheckOut(t, r);
+    }
+    case 'explode_directions': {
+      const t = cmdTab(a.tab), ex = exState(t);
+      let parts, at = 0, dist = a.distance_mm, extra = [];
+      if (a.step !== undefined) {
+        if (a.parts !== undefined || a.nodes !== undefined) throw new Error('step 또는 parts / nodes 중 하나만 지정하세요.');
+        const s = ex.steps[a.step];
+        if (!s) throw new Error(`없는 단계: ${a.step} (0부터, 단계 ${ex.steps.length}개)`);
+        parts = liveParts(t, s); at = s.start;
+        if (dist === undefined) dist = Math.abs(s.dist);
+        extra = [s.dir.map((v) => (s.dist < 0 ? -v : v) || 0)];
+      } else {
+        parts = cmdGroup(t, a, 'parts / nodes');
+        if (a.time_s !== undefined) { if (!(a.time_s >= 0)) throw new Error('time_s: 0 이상'); at = a.time_s; }
+      }
+      if (dist === undefined || dist === 0) dist = niceMm(t.diag * 0.3);
+      if (!(typeof dist === 'number' && dist > 0 && dist <= 1e7)) throw new Error('distance_mm: 0보다 큰 수');
+      let stop = false;
+      run.onCancel.push(() => { stop = true; });
+      const state = exStateKey(t), moved = () => t.closed || exStateKey(t) !== state;
+      const list = await explodeDirections(t, parts, dist, at, extra, {}, () => stop || moved());
+      if (!stop && moved()) throw new Error('찾는 동안 계획이나 모델(보이는 부품, 배치)이 바뀌어 멈췄습니다. 다시 시도하세요.');
+      if (!list) throw new Error('취소되었습니다.');
+      return { tab: t.name, distance_mm: r3(dist), time_s: r3(at), parts: parts.length,
+        directions: list.map((c) => ({ ...(c.axis ? { axis: c.axis } : { direction: r6v(c.dir) }), source: c.source, ...(c.radius ? { radius_mm: r3(c.radius) } : {}),
+          free: c.free, free_mm: r3(c.travel), blocked_by: c.blocker ? { id: c.blocker.id, name: c.blocker.name } : null, ...(c.unsure ? { unsure: true } : {}) })),
+        note: 'free: moves distance_mm without hitting anything; otherwise free_mm until blocked_by. source: axis (X/Y/Z), cylinder (axis of round faces), step (its own direction).' };
     }
     case 'explode_time': {
       const t = cmdTab(a.tab), ex = exState(t);
@@ -6067,7 +6347,8 @@ window.__sv = {
   get persistentGeometries() { let n = 0; originScene.traverse((o) => { if (o.geometry) n++; }); return n; },
   get tabs() { return tabs; }, get active() { return active; }, THREE, renderer, controls, setView, setMode, selectParts, pick, pool,
   // exploded view and the automation commands (MCP tools) as the page runs them
-  explode: { add: addExplodeStep, setTime: setExplodeTime, play: playExplode, stop: stopExplode, state: exState, toggle: toggleExplodePanel, visibleBox, reachOf },
+  explode: { add: addExplodeStep, setTime: setExplodeTime, play: playExplode, stop: stopExplode, state: exState, toggle: toggleExplodePanel, visibleBox, reachOf,
+    check: (t, o) => runExplodeCheck(t, o).promise, checkNow: exCheckNow, stateKey: exStateKey, directions: explodeDirections, cylinderAxes, showIssue: showExplodeIssue },
   runCommand: (cmd, args, run) => runCommand(cmd, args || {}, run),
   video: { options: videoOptions, timeline: videoTimeline, run: runVideoJob, cancel: cancelVideo, open: openVideoDialog, begin: beginVideoJob, end: endVideoJob, saveWeb: saveVideoWeb, get job() { return videoJob; } },
   get mode() { return mode; },
