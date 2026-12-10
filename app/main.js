@@ -4613,7 +4613,7 @@ function playExplode(tab) {
   const ex = exState(tab);
   if (ex.playing) { stopExplode(tab); return; }
   const total = EX.duration(ex.steps);
-  if (!total) { toast('먼저 단계를 추가하세요: 부품을 선택하고 ＋ 선택 부품.'); return; }
+  if (!total) { toast('먼저 단계를 추가하세요: 부품을 선택하고 ＋ 선택 (또는 🪄 자동).'); return; }
   if (ex.t >= total - 1e-9) ex.t = 0; // at the end: from the start again
   const why = explodeBlock(tab);
   if (why) { toast(why, true); return; }
@@ -4710,9 +4710,10 @@ function renderExplodePanel() {
     });
   }
   el.querySelectorAll('.exrow').forEach((row, i) => fillExplodeRow(tab, row, ex.steps[i]));
-  if (!ex.steps.length) el.innerHTML = '<div class="hint">부품을 선택하고(트리에서 조립품을 고르면 통째로) ＋ 선택 부품으로 단계를 추가하세요. 단계마다 방향·거리(mm)·시작·길이(초)를 정합니다.</div>';
+  if (!ex.steps.length) el.innerHTML = '<div class="hint">부품을 선택하고(트리에서 조립품을 고르면 통째로) ＋ 선택으로 단계를 추가하세요. 단계마다 방향·거리(mm)·시작·길이(초)를 정합니다. 🪄 자동은 부딪히지 않는 분해 순서를 찾아 단계를 만듭니다.</div>';
   syncExplodeTime();
   syncExplodeCheck();
+  syncAutoUI();
   scheduleExplodeCheck(tab);
 }
 const exNum = (v) => String(Math.round(v * 1000) / 1000 || 0);
@@ -4938,6 +4939,11 @@ function syncExplodeCheck() {
   } else if (c && c.error) { txt = `간섭 검사 실패: ${c.error}`; cls = 'bad'; }
   else if (c && !c.done) txt = `간섭 검사 중… ${Math.round(c.progress * 100)}%`;
   else txt = '간섭 검사 대기 중…';
+  if (autoJob && autoJob.tab === tab) {
+    const g = autoJob.status && autoJob.status.group;
+    txt = g ? `함께 빠진 묶음을 나누는 중… ${g.k} / ${g.n}` : `자동 분해 순서를 찾는 중… ${autoJob.total ? `${autoJob.done} / ${autoJob.total}` : ''}`;
+    cls = '';
+  }
   el.textContent = txt;
   el.className = `excheck ${cls}`;
   el.classList.toggle('hidden', !txt);
@@ -5041,6 +5047,217 @@ async function showExplodeDirections(r) {
     box.appendChild(b);
   }
 }
+
+// ---------------------------------------------------------------- exploded view: the order found automatically (자동 분해 순서)
+// collide.mjs (autoSequence) takes the assembly apart greedily: the units (the sub-assemblies and parts right below
+// the top of the model tree, or every part) come out one after another, each in a direction it can go without
+// running into anything, the units already out staying where they were put; units that hold each other come out
+// together. The base (the selected parts, else the largest unit) stays. The plan made of it replaces the one there is
+// (undoable) and is checked like any other.
+/** the units an assembly comes apart in: { node, parts (visible) } for the nodes right below the top of the tree
+ *  (the first node with more than one child), or one per part */
+function explodeUnits(tab, level = 'assembly') {
+  if (level === 'part') return tab.parts.filter((p) => p.visible).map((p) => ({ node: null, parts: [p] }));
+  let top = tab.rootNode;
+  while (top.children.length === 1 && !top.children[0].part) top = top.children[0];
+  const nodes = top.children.length ? top.children : [top];
+  return nodes.map((n) => ({ node: n, parts: n.partList.filter((p) => p.visible) })).filter((u) => u.parts.length);
+}
+const AUTO_AXES = [['+z', 1], ['+x', 1.25], ['-x', 1.25], ['+y', 1.25], ['-y', 1.25], ['-z', 1.6]];
+/** the plan that takes tab's model apart -> { steps (for EX.checkPlan), order, stuck, base } or null when stopped.
+ *  o: base (parts that stay; default the largest unit), scope (parts to take apart; default all), level ('assembly' |
+ *  'part'), dur (s per step), margin (mm), shouldStop, onProgress, onStatus ({ phase, i, n, sub, parts, dir, group:
+ *  { k, n } while groups that came out together are taken apart }: what it is doing now, often).
+ *  A sub-assembly that cannot come out as one (a bracket whose bolts go through the base into nuts under it) is
+ *  taken apart one level down, the units out so far staying where they were put. */
+async function autoExplodePlan(tab, o = {}) {
+  const box = (list) => { const b = new THREE.Box3(); for (const p of list) b.union(p.box); return b; };
+  const vol = (list) => { const sz = box(list).getSize(new THREE.Vector3()); return sz.x * sz.y * sz.z; };
+  const scope = o.scope ? new Set(o.scope) : null;
+  const keep = (l) => l.filter((p) => p.visible && (!scope || scope.has(p)));
+  let units = explodeUnits(tab, o.level).map((u) => ({ node: u.node, parts: keep(u.parts) })).filter((u) => u.parts.length);
+  let base = o.base && o.base.length ? o.base.filter((p) => p.visible) : null;
+  if (!base) { // the largest unit stays
+    let big = null;
+    for (const u of units) if (!big || vol(u.parts) > vol(big.parts)) big = u;
+    base = big ? big.parts : [];
+  }
+  const fixedSet = new Set(base);
+  const own = (l) => keep(l).filter((p) => !fixedSet.has(p));
+  units = units.map((u) => ({ node: u.node, parts: own(u.parts) })).filter((u) => u.parts.length);
+  const inUnit = new Set(units.flatMap((u) => u.parts));
+  const fixed = tab.parts.filter((p) => p.visible && !inUnit.has(p)); // the base and whatever is not taken apart
+  const bodies = exBodies(tab.parts.filter((p) => p.visible));
+  const margin = o.margin ?? niceMm(tab.diag * 0.06), opt = { ...exCheckOpts(tab), margin, shouldStop: o.shouldStop };
+  const dirsOf = (parts) => {
+    const dirs = AUTO_AXES.map(([a, pref]) => ({ dir: EX.AXES[a], pref }));
+    for (const c of cylinderAxes(tab, parts)) { const d = c.dir.toArray(); dirs.push({ dir: d, pref: 1.1 }, { dir: d.map((v) => -v || 0), pref: 1.1 }); }
+    return dirs;
+  };
+  const order = [], parked = [];
+  const status = (list, group) => (s) => { if (o.onStatus) o.onStatus({ ...s, parts: s.ids.flatMap((i) => list[i] || []), group }); };
+  let pending = units, stuck = [], doneUnits = 0;
+  const total = () => doneUnits + pending.length;
+  for (;;) {
+    const su = pending.map((u, i) => ({ id: i, bodies: u.parts.map((p) => bodies.get(p)), dirs: dirsOf(u.parts) }));
+    const r = await Collide.autoSequence(su, fixed.map((p) => bodies.get(p)), { ...opt, parked, onStatus: status(pending.map((u) => u.parts)),
+      onProgress: (d) => { if (o.onProgress) o.onProgress(doneUnits + d, total()); } });
+    if (r.stopped) return null;
+    for (const s of r.order) {
+      const parts = s.ids.flatMap((i) => pending[i].parts);
+      const tog = s.groups.filter((g) => g.length > 1).map((g) => g.map((i) => pending[i].parts)); // units that hold each other
+      order.push({ parts, together: tog.length ? tog : null, dir: s.dir, dist: s.dist, unsure: s.unsure });
+      parked.push({ bodies: parts.map((p) => bodies.get(p)), off: s.dir.map((v) => v * s.dist) });
+    }
+    doneUnits += r.order.reduce((n, s) => n + s.ids.length, 0);
+    if (!r.stuck.length) { stuck = []; break; }
+    // what could not come out, one level down where the tree has one (through nodes that only wrap one other)
+    const held = r.stuck.flatMap((s) => s.ids.map((i) => pending[i]));
+    const down = (u) => {
+      if (!u.node) return [u];
+      const kids = u.node.children.map((c) => ({ node: c, parts: own(c.partList) })).filter((c) => c.parts.length);
+      if (!kids.length) return [u]; // a part: as far down as it goes
+      return kids.length === 1 ? down(kids[0]) : kids;
+    };
+    const split = held.flatMap(down);
+    stuck = r.stuck.map((s) => ({ parts: s.ids.flatMap((i) => pending[i].parts), blockers: s.blockers.map((b) => (typeof b === 'string' ? b : pending[b].parts)) }));
+    if (split.length === held.length && split.every((x, i) => x.node === held[i].node)) break; // nothing left to take apart further
+    pending = split;
+  }
+  // units that held each other came out together: after the rest, each such group is taken apart where it was put
+  // (its biggest unit stays, the others come off it; a group in it that comes out together again, the same way)
+  const sets = new Map();
+  const offOf = (p) => {
+    const v = [0, 0, 0];
+    for (const s of order) {
+      let set = sets.get(s);
+      if (!set) sets.set(s, (set = new Set(s.parts)));
+      if (set.has(p)) for (let c = 0; c < 3; c++) v[c] += s.dir[c] * s.dist;
+    }
+    return v;
+  };
+  const queue = order.flatMap((s) => s.together || []);
+  for (let qi = 0; qi < queue.length && qi < 500; qi++) {
+    const group = queue[qi]; // the parts of each unit in it
+    if (group.length < 2) continue;
+    let stay = group[0];
+    for (const g of group) if (vol(g) > vol(stay)) stay = g;
+    const subs = group.filter((g) => g !== stay), all = new Set(group.flat());
+    const start = new Map([...all].map((p) => [p, offOf(p)])); // (a body's key is its part)
+    const around = tab.parts.filter((p) => p.visible && !all.has(p)).map((p) => ({ bodies: [bodies.get(p)], off: offOf(p) }));
+    const su = subs.map((g, i) => ({ id: i, bodies: g.map((p) => bodies.get(p)), dirs: dirsOf(g) }));
+    const r = await Collide.autoSequence(su, stay.map((p) => bodies.get(p)), { ...opt, parked: around, start,
+      onStatus: status(subs, { k: qi + 1, n: queue.length }) });
+    if (r.stopped) return null;
+    for (const s of r.order) {
+      const tog = s.groups.filter((g) => g.length > 1).map((g) => g.map((i) => subs[i]));
+      order.push({ parts: s.ids.flatMap((i) => subs[i]), together: tog.length ? tog : null, dir: s.dir, dist: s.dist, unsure: s.unsure });
+      queue.push(...tog);
+    }
+  }
+  // the distances as they were checked (rounded, a unit put out farther could be in the way of a later one); the
+  // panel shows them rounded
+  const dur = o.dur ?? 1;
+  const steps = order.map((s, i) => ({ parts: s.parts, dir: s.dir, dist: s.dist, start: i * dur, dur, name: explodeGroupName(tab, s.parts) }));
+  return { steps, base, order: order.map((s, i) => ({ ...s, step: i, dist: steps[i].dist })), stuck };
+}
+var autoJob = null; // eslint-disable-line no-var
+/** find the order and make it the plan (undoable). o as autoExplodePlan, and apply (default true) -> the result
+ *  (with applied), or null when stopped (the plan or the model changed meanwhile, the tab closed, cancelled) */
+async function runAutoExplode(tab, o = {}) {
+  if (autoJob) throw new Error('자동 분해 순서를 이미 찾고 있습니다.');
+  const why = tab.loading ? '아직 불러오는 중입니다.' : videoJob ? '영상을 만드는 중입니다. 끝나거나 취소된 뒤 다시 시도하세요.' : '';
+  if (why) throw new Error(why);
+  const job = autoJob = { tab, cancelled: false, done: 0, total: 0, status: null, t0: performance.now(), shown: 0 };
+  const state = exStateKey(tab);
+  if (active === tab) syncAutoUI();
+  // the line under the plan says what it is looking at (at most a few times a second) and how long it has taken
+  const tick = setInterval(() => { if (active === tab) syncAutoLine(); }, 1000);
+  try {
+    const r = await autoExplodePlan(tab, { ...o, shouldStop: () => job.cancelled || tab.closed || exStateKey(tab) !== state || (o.shouldStop && o.shouldStop()),
+      onProgress: (d, n) => { job.done = d; job.total = n; if (active === tab) syncAutoUI(); },
+      onStatus: (s) => {
+        job.status = s;
+        const now = performance.now();
+        if (now - job.shown > 150 && active === tab) { job.shown = now; syncAutoLine(); }
+      } });
+    if (!r || job.cancelled || tab.closed || exStateKey(tab) !== state || videoJob || (o.shouldStop && o.shouldStop())) return null;
+    r.applied = false;
+    if (o.apply !== false && r.steps.length) {
+      record(tab);
+      const ex = exState(tab);
+      ex.playing = 0;
+      ex.steps = EX.checkPlan(r.steps);
+      explodePlanChanged(tab);
+      setExplodeTime(tab, EX.duration(ex.steps)); // shown exploded (assembled while a section is on)
+      r.applied = true;
+    }
+    return r;
+  } finally {
+    clearInterval(tick);
+    autoJob = null;
+    if (active === tab) syncAutoUI();
+  }
+}
+/** a direction for the line under the plan: its axis (+Y), else the vector */
+const autoDirLabel = (d) => {
+  if (!d) return '';
+  for (const [a, v] of Object.entries(EX.AXES)) if (v.every((c, i) => Math.abs(c - d[i]) < 1e-9)) return a.toUpperCase().replace('-', '−');
+  return `축 (${d.map((v) => fmt(v, 2)).join(', ')})`;
+};
+const AUTO_PHASE = { look: '빼낼 수 있는지 확인', wave: '같은 방향으로 함께 뺄 수 있는지 확인', push: '먼저 뺀 부품을 더 밀어 자리 만들기' };
+/** the progress bar (the units looked at in this round) and the line of what the search is doing now */
+function syncAutoLine() {
+  const box = $('exAuto'), tab = active;
+  if (!box) return;
+  const job = autoJob && autoJob.tab === tab && explodeOpen ? autoJob : null;
+  box.classList.toggle('hidden', !job);
+  if (!job) return;
+  const s = job.status, sec = Math.round((performance.now() - job.t0) / 1000);
+  const time = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+  let line = '준비 중…', frac = 0;
+  if (s) {
+    frac = s.n ? Math.min(1, (s.i + (s.sub || 0)) / s.n) : 0;
+    const what = s.parts.length ? partNames(s.parts, 2) : '';
+    line = `${s.group ? `묶음 ${s.group.k}/${s.group.n} 나누기 · ` : ''}${s.i + 1}/${s.n} ${AUTO_PHASE[s.phase] || ''}: ${what}${s.parts.length > 1 ? ` (${s.parts.length}개)` : ''} → ${autoDirLabel(s.dir)}`;
+  }
+  box.querySelector('i').style.width = `${(frac * 100).toFixed(1)}%`;
+  const l = box.querySelector('.exauto-line');
+  l.textContent = `${line} · ${time}`;
+  l.title = l.textContent;
+}
+function syncAutoUI() {
+  const b = $('btnExAuto');
+  if (!b) return;
+  const mine = autoJob && autoJob.tab === active;
+  b.textContent = mine ? '■ 중지' : '🪄 자동';
+  b.classList.toggle('active', !!mine);
+  b.disabled = !!autoJob && !mine;
+  syncExplodeCheck(); // (its line says how far the search is)
+  syncAutoLine();
+}
+const autoSummary = (tab, r) => {
+  const names = (l) => partNames(l, 3);
+  const parts = [`${r.steps.length}단계`, `고정: ${r.base.length ? names(r.base) : '없음'}`];
+  const tog = r.order.filter((s) => s.together);
+  if (tog.length) parts.push(`서로 물려 함께 빼냄: ${tog.flatMap((s) => s.together.map((g) => g.map(names).join(' + '))).join(' / ')}`);
+  if (r.stuck.length) parts.push(`빼낼 수 없음: ${r.stuck.map((s) => names(s.parts)).join(', ')}`);
+  return parts.join(' · ');
+};
+$('btnExAuto').onclick = async () => {
+  const tab = active;
+  if (!tab || tab.loading) return;
+  if (autoJob) { if (autoJob.tab === tab) autoJob.cancelled = true; return; }
+  const ex = exState(tab);
+  if (ex.steps.length && !confirm('지금 단계를 자동으로 찾은 분해 순서로 바꿉니다. (Ctrl+Z로 되돌릴 수 있습니다)')) return;
+  const sel = [...tab.selection].filter((p) => tab.parts.includes(p) && p.visible);
+  try {
+    const r = await runAutoExplode(tab, { base: sel.length ? sel : null });
+    if (!r) { toast('자동 분해 순서 찾기를 멈췄습니다.'); return; }
+    if (!r.steps.length) toast(`빼낼 수 있는 부품이 없습니다. ${autoSummary(tab, r)}`, true);
+    else toast(`자동 분해: ${autoSummary(tab, r)}`, !!r.stuck.length);
+  } catch (e) { toast(e.message, true); }
+};
 
 // ---------------------------------------------------------------- exploded-view video (영상 만들기)
 // The plan is played frame by frame at a fixed size and frame rate - not in real time - on a renderer of its own
@@ -5300,6 +5517,7 @@ function cancelVideo(job = videoJob) { if (job && !job.cancelled) { job.cancelle
 /** why the tab's video cannot be made now ('' when it can): parts still being added or placed would change the model
  *  while it is filmed (their files are read in the background) */
 function videoBlock(tab) {
+  if (autoJob) return '자동 분해 순서를 찾는 중입니다. 끝나거나 중지한 뒤 다시 시도하세요.';
   if (tab.imports) return '부품을 추가하는 중입니다. 다 불러온 뒤 다시 시도하세요.';
   if (placeReady && place.placing && place.placing.tab === tab) return '추가한 부품의 위치를 먼저 정하세요 (클릭: 놓기, Esc: 취소).';
   return explodeBlock(tab);
@@ -6029,6 +6247,35 @@ async function runCommand(cmd, a, run = { cancelled: false, onCancel: [] }) {
           free: c.free, free_mm: r3(c.travel), blocked_by: c.blocker ? { id: c.blocker.id, name: c.blocker.name } : null, ...(c.unsure ? { unsure: true } : {}) })),
         note: 'free: moves distance_mm without hitting anything; otherwise free_mm until blocked_by. source: axis (X/Y/Z), cylinder (axis of round faces), step (its own direction).' };
     }
+    case 'explode_auto': {
+      const t = cmdTab(a.tab);
+      const base = a.base_parts !== undefined || a.base_nodes !== undefined ? cmdGroup(t, { parts: a.base_parts, nodes: a.base_nodes }, 'base_parts / base_nodes') : null;
+      const scope = a.parts !== undefined || a.nodes !== undefined ? cmdGroup(t, a, 'parts / nodes') : null;
+      if (a.unit !== undefined && a.unit !== 'assembly' && a.unit !== 'part') throw new Error("unit: 'assembly' 또는 'part'");
+      if (a.duration_s !== undefined && !(a.duration_s >= EX.MIN_S && a.duration_s <= 60)) throw new Error(`duration_s: ${EX.MIN_S} … 60`);
+      if (a.margin_mm !== undefined && !(a.margin_mm >= 0 && a.margin_mm <= 1e5)) throw new Error('margin_mm: 0 이상');
+      let stop = false;
+      run.onCancel.push(() => { stop = true; });
+      const t0 = performance.now();
+      const r = await runAutoExplode(t, { base, scope, level: a.unit || 'assembly', dur: a.duration_s, margin: a.margin_mm, apply: a.apply !== false, shouldStop: () => stop });
+      if (!r) throw new Error(stop ? '취소되었습니다.' : '찾는 동안 계획이나 모델(보이는 부품, 배치)이 바뀌어 멈췄습니다. 다시 시도하세요.');
+      const ids = (l) => l.map((p) => p.id), nm = (l) => partNames(l, 6);
+      const out = { tab: t.name, applied: r.applied, steps_found: r.steps.length, took_s: r3((performance.now() - t0) / 1000),
+        base: { part_ids: ids(r.base), names: nm(r.base) },
+        order: r.order.map((s) => ({ step: s.step, name: r.steps[s.step].name, part_ids: ids(s.parts).slice(0, 50), part_count: s.parts.length,
+          ...(EX.axisName(s.dir) ? { axis: EX.axisName(s.dir) } : { direction: r6v(s.dir) }), distance_mm: r3(s.dist),
+          ...(s.together ? { together: s.together.map((g) => g.map(nm)) } : {}), ...(s.unsure ? { unsure: true } : {}) })),
+        stuck: r.stuck.map((s) => ({ part_ids: ids(s.parts).slice(0, 50), names: nm(s.parts), held_by: s.blockers.map((b) => (b === 'fixed' ? 'fixed (base or parts not taken apart)' : b === 'parked' ? 'parts taken out before (where they were put)' : nm(b))) })),
+        note: 'order: the steps of the plan made (each moves its parts out along a direction free of collisions, the ones before staying out). together: units that hold each other, taken out as one. stuck: units that cannot come out (held by the base or each other).' };
+      if (r.applied) {
+        const job = runExplodeCheck(t);
+        run.onCancel.push(() => { if (!job.done) job.cancelled = true; });
+        const c = await job.promise;
+        if (c) { const co = explodeCheckOut(t, c); out.check = { ok: co.ok, collisions: co.collisions }; }
+        Object.assign(out, { plan: explodeOut(t) });
+      } else out.steps = r.steps.map((s) => ({ part_ids: ids(s.parts), name: s.name, direction: r6v(s.dir), distance_mm: r3(s.dist), start_s: s.start, duration_s: s.dur }));
+      return out;
+    }
     case 'explode_time': {
       const t = cmdTab(a.tab), ex = exState(t);
       if ((a.time_s === undefined) === (a.at === undefined)) throw new Error('time_s 또는 at 중 하나를 지정하세요.');
@@ -6348,7 +6595,7 @@ window.__sv = {
   get tabs() { return tabs; }, get active() { return active; }, THREE, renderer, controls, setView, setMode, selectParts, pick, pool,
   // exploded view and the automation commands (MCP tools) as the page runs them
   explode: { add: addExplodeStep, setTime: setExplodeTime, play: playExplode, stop: stopExplode, state: exState, toggle: toggleExplodePanel, visibleBox, reachOf,
-    check: (t, o) => runExplodeCheck(t, o).promise, checkNow: exCheckNow, stateKey: exStateKey, directions: explodeDirections, cylinderAxes, showIssue: showExplodeIssue },
+    check: (t, o) => runExplodeCheck(t, o).promise, checkNow: exCheckNow, auto: runAutoExplode, units: (t, l) => explodeUnits(t, l).map((u) => u.parts), get autoJob() { return autoJob; }, stateKey: exStateKey, directions: explodeDirections, cylinderAxes, showIssue: showExplodeIssue },
   runCommand: (cmd, args, run) => runCommand(cmd, args || {}, run),
   video: { options: videoOptions, timeline: videoTimeline, run: runVideoJob, cancel: cancelVideo, open: openVideoDialog, begin: beginVideoJob, end: endVideoJob, saveWeb: saveVideoWeb, get job() { return videoJob; } },
   get mode() { return mode; },

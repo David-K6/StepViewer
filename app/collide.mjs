@@ -231,8 +231,13 @@ function distToSegs(x, y, segs, stopBelow) {
   }
   return best;
 }
-/** triangle a (2D) clipped by triangle b (2D): [area, cx, cy] of the overlap (area 0: none) */
-function clipTri(a, b) {
+/** triangle a (2D) clipped by triangle b (2D): [area, cx, cy] of the overlap (area 0: none). Worked out from b's first
+ *  corner (small numbers); an overlap of less than MIN_AREA is none: two triangles that only meet at an edge leave a
+ *  sliver of rounding noise, whose middle (its moments over its noise area) could be anywhere. */
+const MIN_AREA = 1e-10; // mm²
+function clipTri(a0, b0) {
+  const x0 = b0[0], y0 = b0[1];
+  const a = [a0[0] - x0, a0[1] - y0, a0[2] - x0, a0[3] - y0, a0[4] - x0, a0[5] - y0], b = [0, 0, b0[2] - x0, b0[3] - y0, b0[4] - x0, b0[5] - y0];
   let poly = [[a[0], a[1]], [a[2], a[3]], [a[4], a[5]]];
   const sb = (b[2] - b[0]) * (b[5] - b[1]) - (b[3] - b[1]) * (b[4] - b[0]);
   if (!sb) return [0, 0, 0];
@@ -254,12 +259,12 @@ function clipTri(a, b) {
     const [x0, y0] = poly[i], [x1, y1] = poly[(i + 1) % poly.length], cr = x0 * y1 - x1 * y0;
     A2 += cr; cx += (x0 + x1) * cr; cy += (y0 + y1) * cr;
   }
-  if (Math.abs(A2) < 1e-18) return [0, 0, 0];
-  return [Math.abs(A2) / 2, cx / (3 * A2), cy / (3 * A2)];
+  if (!(Math.abs(A2) / 2 >= MIN_AREA)) return [0, 0, 0];
+  return [Math.abs(A2) / 2, x0 + cx / (3 * A2), y0 + cy / (3 * A2)];
 }
 /** the near pairs block the motion: somewhere their faces overlap (seen along mu) with `lateral` to spare on all
  *  sides. Returns { point } (B's frame), or null. */
-function overlapBlock(A, B, o, mu, pairs, lateral) {
+function overlapBlock(A, B, o, mu, pairs, lateral, all = false) {
   const [u, v] = basis(mu), zero = [0, 0, 0];
   const SA = new Set(), SB = new Set();
   for (const p of pairs) { SA.add(p.ta); SB.add(p.tb); }
@@ -272,9 +277,11 @@ function overlapBlock(A, B, o, mu, pairs, lateral) {
     if (area > 0) cand.push([area, cx, cy, p]);
   }
   if (!cand.length) return null;
+  // all: every overlap is looked at (too many: taken as blocking, { point: null })
+  if (all && cand.length > 1500) return { point: null };
   cand.sort((x, y) => y[0] - x[0]);
   const oa = outline(A, SA, o, u, v), ob = outline(B, SB, zero, u, v);
-  for (let i = 0; i < Math.min(cand.length, 96); i++) {
+  for (let i = 0; i < (all ? cand.length : Math.min(cand.length, 96)); i++) {
     const [, cx, cy, p] = cand[i];
     if (distToSegs(cx, cy, oa, lateral) >= lateral && distToSegs(cx, cy, ob, lateral) >= lateral) {
       // the middle of the overlap, at the height (along mu) of A's face there
@@ -286,6 +293,20 @@ function overlapBlock(A, B, o, mu, pairs, lateral) {
   }
   return null;
 }
+
+/** the highest (ahead2) / lowest (behind2) point of a body's triangle t, moved by o, along mu */
+const zero3 = [0, 0, 0];
+function hTri(body, t, o, mu, hi) {
+  const I = body.I, P = body.P;
+  let h = hi ? -Infinity : Infinity;
+  for (let k = 0; k < 3; k++) {
+    const i = I ? I[t * 3 + k] : t * 3 + k;
+    const x = (P[i * 3] + o[0]) * mu[0] + (P[i * 3 + 1] + o[1]) * mu[1] + (P[i * 3 + 2] + o[2]) * mu[2];
+    h = hi ? Math.max(h, x) : Math.min(h, x);
+  }
+  return h;
+}
+const ahead2 = (body, t, o, mu) => hTri(body, t, o, mu, true), behind2 = (body, t, o, mu) => hTri(body, t, o, mu, false);
 
 const DEG = Math.PI / 180;
 /** a path: times ts (sorted) and at(t) -> [x, y, z]. Its pieces of (nearly) one direction: the faces that count are
@@ -307,6 +328,7 @@ function pathRuns(ts, P, breaks = null) {
     let spread = 0;
     for (const d of r.dirs) spread = Math.max(spread, Math.acos(Math.min(1, d[0] * mu[0] + d[1] * mu[1] + d[2] * mu[2])));
     r.f = { mu, ca: Math.cos(Math.acos(GRAZE) + 1.5 * spread) };
+    r.straight = spread < 1e-6;
   }
   return runs;
 }
@@ -327,6 +349,7 @@ function pacer(opt) {
  *  { t, kind: 'collision' | 'unchecked' | 'stopped', point (B's frame) } at the first time A runs into B.
  *  opt: gap (mm), lateral (mm), maxLooks (per pair: beyond it the rest of the path is 'unchecked'); pace: pacer(). */
 export const MIN_GAP = 1e-4; // mm: faces must have some room to touch in (with none, a step could pass the contact)
+export { clipTri as _clipTri }; // (for the tests)
 /** the overlap ignored between two parts: at most a tenth of the thinner part's smallest size (the tessellation's
  *  error shrinks with the part; a thin layer seen edge-on is no wider than its thickness) */
 export function lateralOf(A, B, lateral, gap) {
@@ -370,6 +393,27 @@ export async function walkPath(A, B, path, opt, pace = null) {
         return { k, t: lo, p: path.at(lo) };
       }
     };
+    // on a straight piece, faces that do not overlap seen along the motion never will: when none of the faces within
+    // `band` overlap so, it goes on as far as the faces beyond the band allow (a part sliding past another it touches
+    // - a screw by the rim of a hole - takes steps of the band, not of what is just beyond gap). Else -1: small steps.
+    // The band widens (x4, a few times) while faces lie just beyond it and still none overlap.
+    const band = 4 * gap;
+    const bandStep = () => {
+      if (!run.straight) return -1;
+      const f = { mu: run.f.mu, ca: GRAZE };
+      let s = -1;
+      for (let w = band, i = 0; i < 5; i++, w *= 4) {
+        const all = nearPairs(A, B, p, f, w);
+        if (all.length >= 4000) break;
+        // a face of B wholly behind A's (along the motion) is never reached going on: not in the way
+        const pairs = all.filter((q) => ahead2(B, q.tb, zero3, f.mu) >= behind2(A, q.ta, p, f.mu) - gap);
+        if (overlapBlock(A, B, p, f.mu, pairs, lateral, true)) break;
+        const d3 = frontDistance(A, B, p, run.f, 0, w);
+        s = Number.isFinite(d3) ? d3 - gap / 2 : Infinity;
+        if (s >= 4 * w) break; // the next faces are well beyond: no need to look wider
+      }
+      return s;
+    };
     let k = run.k0, t = ts[k], p = P[k];
     const tEnd = ts[run.k1];
     while (t < tEnd) {
@@ -377,7 +421,7 @@ export async function walkPath(A, B, path, opt, pace = null) {
       if (pace && await pace()) return { t, kind: 'stopped', point: null, looks };
       const d = frontDistance(A, B, p, run.f, gap);
       if (!Number.isFinite(d)) break; // nothing faces anything on this piece
-      let next;
+      let next, s;
       if (d <= gap) {
         // within reach of where the motion stops, it only comes to rest against the other part (a piece that ends
         // because another step starts or the direction turns goes on: not a stop)
@@ -400,8 +444,8 @@ export async function walkPath(A, B, path, opt, pace = null) {
         // goes: on as far as the other faces allow (a thin wall just behind the contact is not passed over) - and,
         // as the path may bend, only as far as it stays within gap/2 of the straight line it starts along (a side
         // contact must not be turned into, unseen)
-        const d2 = frontDistance(A, B, p, run.f, 0, gap);
-        let b = Number.isFinite(d2) ? d2 - gap / 2 : Infinity;
+        let b = bandStep();
+        if (b < 0) { const d2 = frontDistance(A, B, p, run.f, 0, gap); b = Number.isFinite(d2) ? d2 - gap / 2 : Infinity; }
         if (L > 0) {
           const m = [v[0] / L, v[1] / L, v[2] / L];
           const dev = (q) => {
@@ -423,7 +467,8 @@ export async function walkPath(A, B, path, opt, pace = null) {
           }
         }
         next = ahead(k, t, p, b);
-      } else next = ahead(k, t, p, d - gap / 2); // nothing can touch before this
+      } else if (d <= band && (s = bandStep()) > d - gap / 2) next = ahead(k, t, p, s); // close, sliding past
+      else next = ahead(k, t, p, d - gap / 2); // nothing can touch before this
       ({ k, t, p } = next);
     }
   }
@@ -531,24 +576,298 @@ export async function checkPlan(bodies, steps, progress, opt) {
  *  (unsure: a pair took too many looks to finish; null when stopped). */
 export async function freeTravel(group, others, offs, dir, dist, opt) {
   const z = [0, 0, 0], off = (b) => offs.get(b.key) || z;
-  let travel = dist, blocker = null, point = null, unsure = false, n = 0;
-  const pace = pacer(opt), g = Math.max(opt.gap || 0, MIN_GAP);
-  for (const A of group) {
-    const oa = off(A);
-    for (const B of others) {
-      if ((++n & 4095) === 0 && await pace()) return null;
-      const ob = off(B), base = [oa[0] - ob[0], oa[1] - ob[1], oa[2] - ob[2]];
-      const e = [dir[0] * travel, dir[1] * travel, dir[2] * travel];
-      if (A.box.min.x + base[0] + Math.min(0, e[0]) > B.box.max.x + g || A.box.max.x + base[0] + Math.max(0, e[0]) < B.box.min.x - g
-        || A.box.min.y + base[1] + Math.min(0, e[1]) > B.box.max.y + g || A.box.max.y + base[1] + Math.max(0, e[1]) < B.box.min.y - g
-        || A.box.min.z + base[2] + Math.min(0, e[2]) > B.box.max.z + g || A.box.max.z + base[2] + Math.max(0, e[2]) < B.box.min.z - g) continue;
-      if (await pace()) return null;
-      const r = await walkPath(A, B, { ts: [0, travel], at: (s) => [base[0] + dir[0] * s, base[1] + dir[1] * s, base[2] + dir[2] * s] }, opt, pace);
-      if (r && r.kind === 'stopped') return null;
-      if (r && r.kind === 'unchecked') unsure = true;
-      else if (r && r.t < travel) { travel = r.t; blocker = B.key; point = r.point ? [r.point[0] + ob[0], r.point[1] + ob[1], r.point[2] + ob[2]] : null; }
-      if (travel <= 0) return { travel: 0, free: false, blocker, point, unsure };
+  let travel, blocker = null, point = null, unsure = false, n = 0;
+  const pace = opt.pace || pacer(opt), g = Math.max(opt.gap || 0, MIN_GAP);
+  /** every pair up to `limit` (travel ends as the shortest way any pair can go); false: stopped */
+  const scan = async (limit) => {
+    travel = limit;
+    for (let ai = 0; ai < group.length; ai++) {
+      const A = group[ai], oa = off(A);
+      if (opt.onScan) opt.onScan(ai, group.length);
+      for (const B of others) {
+        if ((++n & 255) === 0 && await pace()) return false;
+        const ob = off(B), base = [oa[0] - ob[0], oa[1] - ob[1], oa[2] - ob[2]];
+        const e = [dir[0] * travel, dir[1] * travel, dir[2] * travel];
+        if (A.box.min.x + base[0] + Math.min(0, e[0]) > B.box.max.x + g || A.box.max.x + base[0] + Math.max(0, e[0]) < B.box.min.x - g
+          || A.box.min.y + base[1] + Math.min(0, e[1]) > B.box.max.y + g || A.box.max.y + base[1] + Math.max(0, e[1]) < B.box.min.y - g
+          || A.box.min.z + base[2] + Math.min(0, e[2]) > B.box.max.z + g || A.box.max.z + base[2] + Math.max(0, e[2]) < B.box.min.z - g) continue;
+        if (await pace()) return false;
+        // opt.memo: what is known of this pair (A, B, the way, their offset) from an earlier look - the walk is not
+        // done again, and goes on from where it was clear up to when it needs to go farther
+        let c = null, r;
+        if (opt.memo) {
+          let mb = opt.memo.get(A);
+          if (!mb) opt.memo.set(A, (mb = new Map()));
+          let mk = mb.get(B);
+          if (!mk) mb.set(B, (mk = new Map()));
+          const key = `${dir[0]},${dir[1]},${dir[2]}|${base[0]},${base[1]},${base[2]}`;
+          c = mk.get(key);
+          if (!c) mk.set(key, (c = { clear: 0, end: null }));
+        }
+        if (c && c.end && c.end.t <= travel) r = c.end; // it meets B (or was left unchecked) within the way
+        else if (c && c.clear >= travel) r = null; // clear that far
+        else {
+          r = await walkPath(A, B, { ts: [c ? c.clear : 0, travel], at: (s) => [base[0] + dir[0] * s, base[1] + dir[1] * s, base[2] + dir[2] * s] }, opt, pace);
+          if (r && r.kind === 'stopped') return false;
+          if (c) { if (r) { c.end = r; c.clear = r.t; } else c.clear = travel; }
+        }
+        if (r && r.kind === 'unchecked') unsure = true;
+        else if (r && r.t < travel) { travel = r.t; blocker = B.key; point = r.point ? [r.point[0] + ob[0], r.point[1] + ob[1], r.point[2] + ob[2]] : null; }
+        if (travel <= 0) return true;
+      }
     }
+    return true;
+  };
+  // first a short way for every pair: a part held where it is (the usual answer) is found without walking the long
+  // way of every other pair first (nor far along the parts it slides past); then, if nothing holds it there, farther
+  for (const lim of [Math.min(dist, g * 20), Math.min(dist, Math.max(dist * 0.05, g * 100)), dist]) {
+    if (!await scan(lim)) return null;
+    if (blocker || lim >= dist) break;
   }
   return { travel, free: !blocker, blocker, point, unsure };
 }
+
+/** an order to take an assembly apart (자동 분해 순서), greedily, looking again after every unit that comes out.
+ *  units: [{ id, bodies, dirs: [{ dir: unit vector, pref }] }] - rigid groups that come out as one (a sub-assembly).
+ *  fixed: bodies that stay where they are (the base). opt: gap, lateral, margin (mm past the rest of the assembly),
+ *  parked ([{ bodies, off }]: units out already, where they are), shouldStop(), onProgress(done, total),
+ *  onStatus({ phase: 'look' | 'wave' | 'push', i, n (the unit i of n looked at in this round), ids (its ids), dir,
+ *  sub (0..1: how far the look at it is) }) - what it is doing now (often: the caller shows it as it likes).
+ *  Each round, every unit left tries its directions: does it get past the rest (the units left, the fixed ones)
+ *  without running into anything - those left, the fixed ones, and the units already out where they were put? Of the
+ *  ones that can, the one that needs to go the shortest way (weighted by its direction's pref: up first) comes out
+ *  and stays out there, together (in one step) with the others that can go the same way as far at the same time. When none can, two units that block each other are put together and tried as one (the
+ *  smallest such pair first); when only fixed parts block them, they are stuck.
+ *  A unit held only by units already out that went its way is not stuck: those are pushed on farther that way (their
+ *  step goes farther; the way on is checked like any other) to make room.
+ *  opt.start (key -> [x, y, z]): where the units and the fixed bodies are when it starts, if not where they were
+ *  assembled (a group that came out together, taken apart where it was put). The dists are from there.
+ *  Returns { order: [{ ids, groups (the units in the step: ids of each), dir, dist, unsure }], stuck: [{ ids, blockers: [ids | 'fixed' | 'parked'] }], stopped }. */
+export async function autoSequence(units, fixed, opt) {
+  const offs = new Map(opt.start || []);
+  const at = (x) => { const o = offs.get(x.key); return o ? x.box.clone().translate(new THREE.Vector3(o[0], o[1], o[2])) : x.box; };
+  const boxOf = (bodies) => { const b = new THREE.Box3(); for (const x of bodies) b.union(at(x)); return b; }; // where they are now
+  const mk = (id, ids, bodies, dirs) => ({ id, ids, bodies, dirs, box: boxOf(bodies) });
+  let rem = units.filter((u) => u.bodies.length).map((u) => mk(u.id, [u.id], u.bodies, u.dirs));
+  const fixedBox = fixed.map(at);
+  const total = rem.length, owner = new Map(), order = [], parked = [];
+  for (const u of rem) for (const b of u.bodies) owner.set(b.key, u);
+  for (const p of opt.parked || []) { // units out already (an earlier search): where they were put
+    for (const b of p.bodies) offs.set(b.key, p.off);
+    const u = { id: null, ids: ['parked'], bodies: p.bodies, dirs: [], box: boxOf(p.bodies) };
+    parked.push(u);
+    for (const b of p.bodies) owner.set(b.key, u);
+  }
+  const moveBy = (bodies, v) => { for (const b of bodies) { const o = offs.get(b.key) || [0, 0, 0]; offs.set(b.key, [o[0] + v[0], o[1] + v[1], o[2] + v[2]]); } };
+  const cache = new Map(); // unit -> [entry per direction]
+  let nextId = 0;
+  const along = (box, m, hi) => { // farthest (hi) / nearest corner of a box along m
+    let v = 0;
+    for (const [c, k] of [['x', 0], ['y', 1], ['z', 2]]) { const a = box.min[c] * m[k], b = box.max[c] * m[k]; v += hi ? Math.max(a, b) : Math.min(a, b); }
+    return v;
+  };
+  /** how far u must go along m to be past what is in its way (the units left and the fixed parts that overlap it seen
+   *  along m) and a margin (base), and how far it goes to leave room for the units behind it that come out the same
+   *  way later (D: a margin more for each, at most three: a plate over a hundred screws is not sent a hundred margins
+   *  away; one that comes out later and finds it in the way goes another way or stops short) */
+  const need = (u, m) => {
+    const [a, b] = basis(m), span = (box, w) => [along(box, w, false), along(box, w, true)];
+    const ua = span(u.box, a), ub = span(u.box, b), u0 = along(u.box, m, false);
+    const over = (box) => { const va = span(box, a), vb = span(box, b); return va[0] < ua[1] && va[1] > ua[0] && vb[0] < ub[1] && vb[1] > ub[0]; };
+    let far = -Infinity, behind = 0;
+    for (const f of fixedBox) if (over(f)) far = Math.max(far, along(f, m, true));
+    for (const v of rem) {
+      if (v === u || !over(v.box)) continue;
+      far = Math.max(far, along(v.box, m, true));
+      if (along(v.box, m, false) < u0) behind++;
+    }
+    const base = (far > -Infinity ? Math.max(0, far - u0) : 0) + opt.margin;
+    return { base, D: base + Math.min(behind, 3) * opt.margin };
+  };
+  // one pacer for the whole search (the page keeps breathing); the pair walks remembered (the bodies left are where
+  // they were assembled, the ones out where they were put: a pair looked at again is the same pair)
+  let cur = null;
+  const tell = (phase, i, n, u, m) => { if (opt.onStatus) opt.onStatus((cur = { phase, i, n, ids: u.ids, dir: m, sub: 0 })); };
+  const pace = pacer(opt), fopt = { ...opt, pace, memo: new Map(), onScan: (k, n) => { if (cur && opt.onStatus) { cur.sub = k / n; opt.onStatus(cur); } } };
+  const breathe = async () => { if (await pace()) throw STOPPED; };
+  const free = async (u, others, m, D) => {
+    const r = await freeTravel(u.bodies, others, offs, m, D, fopt);
+    if (!r) throw STOPPED;
+    return r;
+  };
+  const who = (key) => (key == null ? null : owner.get(key) || 'fixed');
+  const same = (p, q) => p.every((c, i) => Math.abs(c - q[i]) < 1e-9);
+  /** a unit held by units out already that went the way it would go: push them on that way, past where it will end
+   *  (all of their step: it moves as one), farthest first; each push checked against everything where it is now.
+   *  True when it pushed (the units may get out now: every look is taken again). */
+  const pushOn = async () => {
+    const cands = [];
+    for (const u of rem) {
+      const es = cache.get(u) || [];
+      u.dirs.forEach((d, di) => {
+        const e = es[di], p = e && e.byParked && e.blocker;
+        if (p && p.step != null) cands.push({ u, m: d.dir, score: need(u, d.dir).base * d.pref });
+      });
+    }
+    cands.sort((x, y) => x.score - y.score);
+    const g = Math.max(opt.gap || 0, MIN_GAP), far = 50 * opt.margin;
+    const shift = (box, d, by) => box.clone().translate(new THREE.Vector3(d[0] * by, d[1] * by, d[2] * by));
+    const inLine = (p, q, w) => { // p and q overlap seen along w
+      const [a, b] = basis(w);
+      return along(p, a, false) < along(q, a, true) && along(p, a, true) > along(q, a, false) && along(p, b, false) < along(q, b, true) && along(p, b, true) > along(q, b, false);
+    };
+    for (const [ci, { u, m }] of cands.slice(0, 8).entries()) {
+      await breathe();
+      tell('push', ci, Math.min(cands.length, 8), u, m);
+      // the steps with a unit in its way (or in the way of one pushed on), and how much farther each has to go on
+      // its own way: one that went the same way, past where the one behind it ends (only one farther on is pushed:
+      // two side by side would push each other on for ever); one that went another way, out of the room the other
+      // sweeps; and a margin
+      const ways = parked.filter((p) => p.step != null).map((p) => ({ p, box: boxOf(p.bodies), d: order[p.step].dir }));
+      const D = need(u, m).D, extra = new Map();
+      const movers = [{ from: u.box, to: shift(u.box, m, D), d: m, step: null }];
+      let settled = false;
+      for (let it = 0; it < 64 && !settled; it++) {
+        settled = true;
+        for (const { p, box, d } of ways) {
+          const e0 = extra.get(p.step) || 0, now = shift(box, d, e0);
+          for (const q of movers) {
+            if (q.step === p.step) continue;
+            let by;
+            if (same(d, q.d)) {
+              if (!inLine(box, q.from, d) || along(box, d, false) <= along(q.from, d, false)) continue;
+              by = along(q.to, d, true) + opt.margin - along(box, d, false);
+            } else {
+              const sw = q.from.clone().union(q.to).expandByScalar(g);
+              if (!sw.intersectsBox(now)) continue;
+              by = along(sw, d, true) + opt.margin - along(box, d, false);
+            }
+            if (by > e0 + 1e-9) { extra.set(p.step, by); settled = false; break; }
+          }
+        }
+        movers.length = 1;
+        for (const { p, box, d } of ways) if (extra.has(p.step)) movers.push({ from: box, to: shift(box, d, extra.get(p.step)), d, step: p.step });
+      }
+      if (!settled || !extra.size || [...extra.values()].some((v) => v > far)) continue;
+      // push them, each when its way on is free (the ones farther on first: tried again while any moves)
+      const todo = [...extra.keys()], done2 = [];
+      for (let moved = true; todo.length && moved;) {
+        moved = false;
+        for (const s of [...todo]) {
+          const mine = parked.filter((p) => p.step === s), mineB = new Set(mine.flatMap((p) => p.bodies));
+          const others = [...fixed];
+          for (const x of rem) others.push(...x.bodies);
+          for (const p of parked) for (const bd of p.bodies) if (!mineB.has(bd)) others.push(bd);
+          const by = extra.get(s), d = order[s].dir;
+          let ok = true;
+          for (const w of mine) { const r = await free(w, others, d, by); if (!r.free) { ok = false; break; } }
+          if (!ok) continue;
+          const v = [d[0] * by, d[1] * by, d[2] * by];
+          for (const w of mine) moveBy(w.bodies, v);
+          order[s].dist += by;
+          done2.push([s, mine, v, by]);
+          todo.splice(todo.indexOf(s), 1);
+          moved = true;
+        }
+      }
+      if (!todo.length) { cache.clear(); return true; }
+      for (const [s, mine, v, by] of done2.reverse()) { for (const w of mine) moveBy(w.bodies, v.map((c) => -c)); order[s].dist -= by; } // undone
+    }
+    return false;
+  };
+  let pushes = 0;
+  try {
+    let done = 0;
+    while (rem.length) {
+      if (opt.onProgress) opt.onProgress(done, total);
+      let best = null;
+      for (const [ui, u] of rem.entries()) {
+        await breathe();
+        let es = cache.get(u);
+        if (!es) cache.set(u, (es = []));
+        // its directions by what they would score at best (the way out and its pref): the first free one is its best,
+        // and one that cannot beat the best so far is not looked at
+        const tries = u.dirs.map((d, di) => ({ di, ...d, ...need(u, d.dir) })).sort((x, y) => x.base * x.pref - y.base * y.pref);
+        for (const { di, dir: m, pref, base, D } of tries) {
+          if (best && base * pref >= best.score) break;
+          let e = es[di];
+          // what blocked it where it was assembled has come out (or was put together with another): look again.
+          // (A unit already out stays where it was put: what it blocks stays blocked.)
+          if (e && e.blocker && e.blocker !== 'fixed' && !e.byParked && !rem.includes(e.blocker)) e = null;
+          if (!e || (!e.blocker && D > e.tested)) {
+            const others = [...fixed];
+            for (const v of rem) if (v !== u) others.push(...v.bodies);
+            for (const p of parked) others.push(...p.bodies);
+            tell('look', ui, rem.length, u, m);
+            const r = await free(u, others, m, D);
+            const bl = r.free ? null : who(r.blocker);
+            e = es[di] = { reach: r.free ? D : r.travel, tested: D, blocker: bl, unsure: r.unsure, seen: parked.length, byParked: parked.includes(bl) };
+          } else if (e.reach >= base && e.seen < parked.length) {
+            // free so far: only the units put out since could be in its way now
+            tell('look', ui, rem.length, u, m);
+            const r = await free(u, parked.slice(e.seen).flatMap((p) => p.bodies), m, D);
+            if (!r.free && r.travel < e.reach) { e.reach = r.travel; e.blocker = who(r.blocker); e.byParked = true; } // (what held it before still does)
+            e.unsure = e.unsure || r.unsure;
+            e.seen = parked.length;
+          }
+          if (e.reach >= base) { // out of the way; as far as D when that is free, else short of what is there
+            const score = base * pref, go = e.reach >= D ? D : Math.max(base, e.reach - opt.margin / 2);
+            if (!best || score < best.score) best = { u, m, D: go, score, unsure: e.unsure };
+            break;
+          }
+        }
+      }
+      if (best) {
+        const { u, m, D } = best;
+        // the others that can come out the same way at the same time (one step): never in line with one of them
+        // along m (so they cannot meet), out of the way within D, and free for D with everything else in place
+        const wave = [u], [a, b] = basis(m), span = (box, w) => [along(box, w, false), along(box, w, true)];
+        const inLine = (p, q) => { const pa = span(p, a), qa = span(q, a), pb = span(p, b), qb = span(q, b); return pa[0] < qa[1] && pa[1] > qa[0] && pb[0] < qb[1] && pb[1] > qb[0]; };
+        let unsure = !!best.unsure;
+        for (const [vi, v] of rem.entries()) {
+          await breathe();
+          if (v === u || !v.dirs.some((d) => d.dir.every((c, i) => Math.abs(c - m[i]) < 1e-9))) continue;
+          if (wave.some((w) => inLine(v.box, w.box)) || need(v, m).base > D) continue;
+          const others = [...fixed];
+          for (const x of rem) if (x !== v) others.push(...x.bodies);
+          for (const p of parked) others.push(...p.bodies);
+          tell('wave', vi, rem.length, v, m);
+          const r = await free(v, others, m, D);
+          if (r.free) { wave.push(v); unsure = unsure || r.unsure; if (opt.onProgress) opt.onProgress(done + wave.length, total); }
+        }
+        rem = rem.filter((v) => !wave.includes(v));
+        for (const w of wave) { parked.push(w); w.step = order.length; moveBy(w.bodies, [m[0] * D, m[1] * D, m[2] * D]); }
+        order.push({ ids: wave.flatMap((w) => w.ids), groups: wave.map((w) => w.ids), dir: m, dist: D, unsure });
+        done += wave.reduce((n, w) => n + w.ids.length, 0);
+        continue;
+      }
+      if (pushes < 2 * total + 4 && await pushOn()) { pushes++; continue; }
+      // none can come out: put two that block each other together (the smallest pair), or stop
+      let pair = null;
+      for (const u of rem) for (const e of cache.get(u) || []) {
+        if (!e || !e.blocker || e.blocker === 'fixed' || !rem.includes(e.blocker)) continue;
+        const v = e.blocker, vol = u.box.clone().union(v.box).getSize(new THREE.Vector3());
+        const size = vol.x * vol.y * vol.z;
+        if (!pair || size < pair.size) pair = { u, v, size };
+      }
+      if (!pair) {
+        const stuck = rem.map((u) => ({ ids: u.ids, blockers: [...new Set((cache.get(u) || []).filter(Boolean).map((e) => (e.blocker === 'fixed' ? 'fixed' : e.blocker ? e.blocker.ids : null)).filter(Boolean).flat())] }));
+        return { order, stuck, stopped: false };
+      }
+      const dirs = [];
+      for (const d of [...pair.u.dirs, ...pair.v.dirs]) {
+        const same = dirs.find((x) => x.dir.every((c, i) => Math.abs(c - d.dir[i]) < 1e-9));
+        if (same) same.pref = Math.min(same.pref, d.pref); else dirs.push({ ...d });
+      }
+      const M = mk(`m${nextId++}`, [...pair.u.ids, ...pair.v.ids], [...pair.u.bodies, ...pair.v.bodies], dirs);
+      for (const b of M.bodies) owner.set(b.key, M);
+      rem = [...rem.filter((x) => x !== pair.u && x !== pair.v), M];
+    }
+    if (opt.onProgress) opt.onProgress(total, total);
+    return { order, stuck: [], stopped: false };
+  } catch (e) {
+    if (e === STOPPED) return { order, stuck: [], stopped: true };
+    throw e;
+  }
+}
+const STOPPED = new Error('stopped');
