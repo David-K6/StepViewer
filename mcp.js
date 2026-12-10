@@ -102,6 +102,20 @@ const TOOLS = [
     cmd: 'explode_directions', timeout: 600000,
   },
   {
+    name: 'auto_explode_plan',
+    description: 'Find a disassembly order automatically and make it the exploded-view plan (undoable): the units (the sub-assemblies and parts right below the top of the model tree, or every part with unit "part") come out one after another, each along a direction it can go without hitting anything (the six axes and the axes of its round faces; up preferred), the ones already out staying where they were put; units that hold each other come out together. The base stays (default: the largest unit). Hidden parts take no part. Only straight moves: threads, snaps and anything that needs turning are not understood. Returns the order, what came out together, what could not come out (and what holds it), and the collision check of the new plan.',
+    inputSchema: { type: 'object', properties: { tab: TAB,
+      base_parts: { type: 'array', items: { type: 'integer' }, description: 'Part ids (get_model) that stay (the base)' },
+      base_nodes: { type: 'array', items: { type: 'integer' }, description: 'Model-tree node ids (get_tree) that stay' },
+      parts: { type: 'array', items: { type: 'integer' }, description: 'Only take these parts apart (the rest stays); default all' },
+      nodes: { type: 'array', items: { type: 'integer' }, description: 'Only take the parts below these nodes apart' },
+      unit: { type: 'string', enum: ['assembly', 'part'], description: 'What comes out as one: the sub-assemblies right below the top of the tree (default) or every part' },
+      duration_s: { type: 'number', minimum: 0.01, maximum: 60, description: 'Seconds per step (default 1); the steps follow each other' },
+      margin_mm: { type: 'number', minimum: 0, description: 'Room left past the rest of the assembly (default 6 % of the model diagonal)' },
+      apply: { type: 'boolean', description: 'Make it the plan (default true); false: only return it' } } },
+    cmd: 'explode_auto', timeout: 1800000,
+  },
+  {
     name: 'export_video',
     description: 'Save the exploded-view plan of a tab as an MP4 video (H.264): it holds assembled, explodes, holds exploded (and with round_trip assembles again), rendered frame by frame at a fixed size and frame rate. The camera is fitted around everything the video shows (camera "fit", default) or kept as the view is now ("current"), and can turn orbit_deg degrees about the view\'s up axis. Measurements, sections and handles are not in the video. Needs a plan (set_explode_plan) and no section. Returns the file path, size, frames and duration.',
     inputSchema: {
@@ -220,7 +234,7 @@ function invalid(schema, v, at) {
 
 const INSTRUCTIONS = 'StepViewer shows CAD models (STEP, SolidWorks, Parasolid, URDF robots, STL/OBJ) in a window on this PC. '
   + 'Start with viewer_status or open_files (absolute paths). Units are mm and degrees. For URDF robots use get_joints, then set_joints; '
-  + 'for an exploded view use get_tree / get_model, then set_explode_plan and set_explode_time (check_explode_plan finds collisions, suggest_explode_directions free ways; export_video saves it as MP4); '
+  + 'for an exploded view use get_tree / get_model, then set_explode_plan and set_explode_time (auto_explode_plan finds an order, check_explode_plan finds collisions, suggest_explode_directions free ways; export_video saves it as MP4); '
   + 'check the result with screenshot. Commands act on the window the user used last.';
 
 module.exports = function runMcp(ctx) {

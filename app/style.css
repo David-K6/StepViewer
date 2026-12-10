@@ -134,6 +134,11 @@ input[type=range] { accent-color: var(--acc); }
 .excheck.ok { color: #8fe3a1; }
 .excheck.warn { color: #ffd166; }
 .excheck.bad { color: #ff9b93; }
+.exauto { padding: 4px 6px 0; }
+.exauto.hidden { display: none; }
+.exbar { height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.12); overflow: hidden; }
+.exbar i { display: block; height: 100%; width: 0; background: var(--acc); transition: width 0.15s linear; }
+.exauto-line { font-size: 11px; color: var(--muted); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sec-row { display: grid; grid-template-columns: 46px 1fr 72px 28px; gap: 6px; align-items: center; padding: 3px 8px; }
 .sec-row[data-axis=c] { grid-template-columns: 46px 1fr 72px 28px; }
 .sec-row input[type=number] { width: 72px; }

@@ -166,6 +166,102 @@ async function geometry() {
     const rstop = await C.checkPlan(own, po, X.progress, { gap: 0.01, lateral: 0.1, shouldStop: () => true });
     check(ro.pairs === 0 && longest < 200 && rstop.stopped, '4000 parts in 4000 steps: paced (no long freeze) and stoppable', `${Math.round(longest)} ms, stopped ${rstop.stopped}`);
   }
+  // two triangles that only meet at an edge (far from the origin): no overlap, whichever clips the other (rounding
+  // noise once gave a sliver whose middle could be anywhere, and a collision that depended on which part moved)
+  {
+    const o = [53.8, -10.6], t1 = [0, 0, 3, 0, 0, 3].map((v, i) => v + o[i % 2]), t2 = [3, 0, 0, 3, 3, 3].map((v, i) => v + o[i % 2]);
+    const r1 = C._clipTri(t1, t2), r2 = C._clipTri(t2, t1);
+    const big = C._clipTri([0, 0, 4, 0, 0, 4].map((v, i) => v + o[i % 2]), [0, 0, 2, 0, 0, 2].map((v, i) => v + o[i % 2]));
+    check(r1[0] === 0 && r2[0] === 0 && Math.abs(big[0] - 2) < 1e-9 && Math.abs(big[1] - (o[0] + 2 / 3)) < 1e-9 && Math.abs(big[2] - (o[1] + 2 / 3)) < 1e-9,
+      'overlap of two triangles: none when they only meet at an edge, either way round; a real one with its middle', JSON.stringify({ r1, r2, big }));
+  }
+  // ---- the order to take it apart (자동 분해 순서)
+  {
+    const AX = [['+z', 1], ['+x', 1.25], ['-x', 1.25], ['+y', 1.25], ['-y', 1.25], ['-z', 1.6]].map(([a, pref]) => ({ dir: X.direction(a), pref, axis: a }));
+    const unit = (id, ...bodies) => ({ id, bodies, dirs: AX });
+    const aopt = { gap: 0.01, lateral: 0.1, margin: 5 };
+    // a stack on a fixed base: block, lid on it, cap on the lid -> cap, lid, block, all up, spaced out
+    const sBase = body('sBase', box(-50, -50, -10, 50, 50, 0)), sBlock = body('sBlock', box(-10, -10, 0, 10, 10, 10));
+    const sLid = body('sLid', box(-15, -15, 10, 15, 15, 12)), sCap = body('sCap', box(-3, -3, 12, 3, 3, 15));
+    const r1 = await C.autoSequence([unit('block', sBlock), unit('lid', sLid), unit('cap', sCap)], [sBase], aopt);
+    const o1 = r1.order.map((o) => `${o.ids.join('+')}:${X.axisName(o.dir)}:${o.dist}`);
+    check(o1.join() === 'cap:+z:15,lid:+z:10,block:+z:5' && !r1.stuck.length, 'auto: a stack comes apart from the top, each one up, the first ones farther', JSON.stringify(r1.order.map((o) => [o.ids, o.dir, o.dist])));
+    // and the plan made of it has no collision
+    const plan1 = X.checkPlan(r1.order.map((o) => ({ parts: o.ids.map((id) => ({ block: 'sBlock', lid: 'sLid', cap: 'sCap' })[id]), dir: o.dir, dist: o.dist })));
+    const c1 = await C.checkPlan(new Map([sBase, sBlock, sLid, sCap].map((b) => [b.key, b])), plan1, X.progress, aopt);
+    check(c1.issues.length === 0, 'auto: its plan passes the collision check', JSON.stringify(c1.issues));
+    // parts side by side on the base that all go up: one step; one under the lid comes after
+    const n1 = body('n1', box(20, 0, 0, 25, 5, 5)), n2 = body('n2', box(30, 0, 0, 35, 5, 5)), n3 = body('n3', box(40, 0, 0, 45, 5, 5));
+    const rw = await C.autoSequence([unit('n1', n1), unit('n2', n2), unit('n3', n3), unit('block', sBlock), unit('lid', sLid)], [sBase], aopt);
+    check(rw.order.length === 2 && rw.order[0].ids.sort().join() === 'lid,n1,n2,n3' && rw.order[1].ids.join() === 'block' && rw.order[0].groups.length === 4,
+      'auto: units that can go the same way at the same time are one step', JSON.stringify(rw.order.map((o) => [o.ids, o.dist])));
+    // a unit held in a tunnel (only +X), with a unit put out earlier in its way beyond its way out and another put
+    // out later farther on: what it found against the first must not be forgotten when it looks at the second
+    {
+      const at = (key, x, y, z, w = 1, h = 1, d = 1) => body(key, box(x, y, z, x + w, y + h, z + d)); // corner and size
+      const U = at('U', 0, 0, 0), V = at('V', 15, 0, -6), W = at('W', -5, 0, 0), Z = at('Z', -10, 0, 0), Pk = at('Pk', 11, 0, -5);
+      const fx = [at('floor', -12, -1, -1, 14, 3, 1), at('roofT', -12, -1, 1, 14, 3, 1), at('wall1', -12, -1, 0, 14, 1, 1), at('wall2', -12, 1, 0, 14, 1, 1),
+        at('back', -12, 0, 0, 1, 1, 1), body('spacer', mergeGeo(THREE, [box(14, 0, -6, 15, 1, -5), box(16, 0, -6, 17, 1, -5)]))];
+      const rc = await C.autoSequence([U, Pk, V, W, Z].map((b) => unit(b.key, b)), fx, { gap: 0.01, lateral: 0.03, margin: 5 });
+      const pc = X.checkPlan(rc.order.map((o) => ({ parts: o.ids, dir: o.dir, dist: o.dist })));
+      const cc = await C.checkPlan(new Map([U, V, W, Z, Pk, ...fx].map((b) => [b.key, b])), pc, X.progress, { gap: 0.01, lateral: 0.03 });
+      check(cc.issues.length === 0, 'auto: a unit put out earlier stays in the way (what is found later never lengthens the way)', JSON.stringify({ order: rc.order.map((o) => [o.ids, o.dir, o.dist]), issues: cc.issues.map((i) => [i.step, i.mover, i.obstacle]) }));
+    }
+    // a unit that can only go +Y down a channel and through a frame far ahead, with units put out earlier in its way:
+    // they are pushed on (their steps go farther) - one that went +Y the same way, one that went up (+Z) out of it
+    {
+      const at = (key, x, y, z, w, h, d) => body(key, box(x, y, z, x + w, y + h, z + d));
+      const frame = body('frame', mergeGeo(THREE, [box(-5, 20, -5, 2, 25, 15), box(8, 20, -5, 15, 25, 15), box(2, 20, -5, 8, 25, 2), box(2, 20, 10, 8, 25, 15)])); // a hole x 2..8, z 2..10
+      const chan = (len, roofLen) => [at('floor', 2, -1, 1, 6, len + 1, 1), at('wallL', 1, -1, 2, 1, len + 1, 8), at('wallR', 8, -1, 2, 1, len + 1, 8), at('back', 2, -1, 2, 6, 1, 8), at('roof', 2, -1, 9, 6, roofLen + 1, 1)];
+      // same way: K in front of G in the channel goes first (+Y, past the frame), and G, going farther, would end in it
+      const G = at('G', 2, 0, 2, 6, 10, 7), K = at('K', 4, 10, 4, 2, 2, 2);
+      const fx1 = [frame, ...chan(12, 12)];
+      const rk = await C.autoSequence([unit('G', G), unit('K', K)], fx1, aopt);
+      const pk = X.checkPlan(rk.order.map((o) => ({ parts: o.ids, dir: o.dir, dist: o.dist })));
+      const ck = await C.checkPlan(new Map([G, K, ...fx1].map((b) => [b.key, b])), pk, X.progress, aopt);
+      check(!rk.stuck.length && rk.order.map((o) => `${o.ids}:${X.axisName(o.dir)}`).join() === 'K:+y,G:+y' && rk.order[0].dist > 30 && ck.issues.length === 0,
+        'auto: a unit put out the same way earlier, in the way of one that goes farther, is pushed on (not stuck)', JSON.stringify({ order: rk.order.map((o) => [o.ids, X.axisName(o.dir), o.dist]), stuck: rk.stuck, issues: ck.issues.length }));
+      // another way: T in front of G goes up out of the channel (the roof ends before it), but not out of G's way on
+      const T = at('T', 2, 12, 2, 6, 2, 2);
+      const fx2 = [frame, ...chan(14, 12)];
+      const rt = await C.autoSequence([unit('G', G), unit('T', T)], fx2, aopt);
+      const pt = X.checkPlan(rt.order.map((o) => ({ parts: o.ids, dir: o.dir, dist: o.dist })));
+      const ct = await C.checkPlan(new Map([G, T, ...fx2].map((b) => [b.key, b])), pt, X.progress, aopt);
+      check(!rt.stuck.length && rt.order.map((o) => `${o.ids}:${X.axisName(o.dir)}`).join() === 'T:+z,G:+y' && ct.issues.length === 0,
+        'auto: a unit put out another way earlier, still in the way of one, is pushed on its own way (not stuck)', JSON.stringify({ order: rt.order.map((o) => [o.ids, X.axisName(o.dir), o.dist]), stuck: rt.stuck, issues: ct.issues.length }));
+    }
+    // where it starts (opt.start: a group taken apart where it was put): the same order as where it was assembled
+    {
+      const off = [100, 40, 7], start = new Map([sBase, sBlock, sLid, sCap].map((b) => [b.key, off]));
+      const r5 = await C.autoSequence([unit('block', sBlock), unit('lid', sLid), unit('cap', sCap)], [sBase], { ...aopt, start });
+      check(r5.order.map((o) => `${o.ids.join('+')}:${X.axisName(o.dir)}:${o.dist}`).join() === 'cap:+z:15,lid:+z:10,block:+z:5',
+        'auto: started where it was put (start offsets), the stack comes apart the same way', JSON.stringify(r5.order.map((o) => [o.ids, o.dir, o.dist])));
+    }
+    // many units far apart: the search breathes (a timer gets its turn) and stops when asked
+    {
+      const many = [];
+      for (let i = 0; i < 1500; i++) many.push(unit('c' + i, { key: 'c' + i, box: new THREE.Box3(new THREE.Vector3(i * 3, 0, 0), new THREE.Vector3(i * 3 + 1, 1, 1)), P: new Float32Array(0), I: null, N: new Float32Array(0) }));
+      let longest = 0, last = performance.now();
+      const timer = setInterval(() => { const now = performance.now(); longest = Math.max(longest, now - last); last = now; }, 1);
+      let asked = 0;
+      const rs = await C.autoSequence(many, [], { gap: 0.01, lateral: 0.03, margin: 5, shouldStop: () => ++asked > 3 });
+      clearInterval(timer);
+      check(rs.stopped && asked > 3 && longest < 300, 'auto: 1500 units far apart: it breathes and stops when asked', `${Math.round(longest)} ms, stopped ${rs.stopped}`);
+    }
+    // two parts that hold each other (a post of the top one in a hole of the lower one), under a fixed roof: they come
+    // out together, sideways
+    const frame = mergeGeo(THREE, [box(0, 0, 0, 4, 10, 10), box(6, 0, 0, 10, 10, 10), box(4, 0, 0, 6, 4, 10), box(4, 6, 0, 6, 10, 10)]);
+    const tee = mergeGeo(THREE, [box(-2, -2, 10, 12, 12, 12), box(4.2, 4.2, 2, 5.8, 5.8, 10)]);
+    const P = body('P', frame), Q = body('Q', tee), roof = body('roof', box(-20, -20, 12, 30, 30, 14));
+    const r2 = await C.autoSequence([unit('P', P), unit('Q', Q)], [sBase, roof], aopt);
+    check(r2.order.length === 1 && r2.order[0].ids.sort().join() === 'P,Q' && Math.abs(r2.order[0].dir[2]) < 1e-9 && !r2.stuck.length,
+      'auto: two parts that hold each other come out together (sideways, under the roof)', JSON.stringify(r2));
+    // a part locked in by the fixed parts: stuck, and what holds it is said
+    const cage = body('cage', mergeGeo(THREE, [box(-20, -20, 0, -15, 20, 20), box(15, -20, 0, 20, 20, 20), box(-20, -20, 0, 20, -15, 20), box(-20, 15, 0, 20, 20, 20)]));
+    const inside = body('inside', box(-5, -5, 0, 5, 5, 5));
+    const r3 = await C.autoSequence([unit('inside', inside)], [sBase, cage, body('roof2', box(-30, -30, 20, 30, 30, 22))], aopt);
+    check(r3.order.length === 0 && r3.stuck.length === 1 && r3.stuck[0].blockers.join() === 'fixed', 'auto: a part locked in by fixed parts is reported stuck', JSON.stringify(r3));
+  }
   // the plan: steps over time, two moving parts, timing and which step is to blame
   {
     const bodies = new Map([['table', table], ['block', blk], ['lip2', lipGap]]);
@@ -368,6 +464,131 @@ async function viewer() {
       return p;
     }, ids.lid);
     check(/바뀌어/.test(race), 'suggest: the model changing while directions are found is an error, not an old answer', race);
+    // ---- 🪄: the order found automatically (the plate stays: the largest)
+    await cmd('explode_set', { steps: [{ parts: [ids.pin], axis: '-x', distance_mm: 5 }], show: 'assembled' });
+    await ev(() => window.__sv.selectParts([])); // (selected parts would be the base)
+    page.once('dialog', (d) => d.accept()); // "replace the steps?"
+    await ev(() => { // what the line under the plan says while it looks
+      window.__autoLines = [];
+      const l = document.querySelector('#exAuto .exauto-line');
+      window.__autoObs = new MutationObserver(() => window.__autoLines.push(l.textContent));
+      window.__autoObs.observe(l, { childList: true, characterData: true, subtree: true });
+    });
+    await page.click('#btnExAuto');
+    await page.waitForFunction(() => !window.__sv.explode.autoJob && window.__sv.explode.state(window.__sv.active).steps.some((s) => s.name.includes('block')), { timeout: 30000 });
+    const lines = await ev(() => { window.__autoObs.disconnect(); return { l: window.__autoLines, hidden: document.getElementById('exAuto').classList.contains('hidden') }; });
+    check(lines.l.some((t) => /^\d+\/\d+ 빼낼 수 있는지 확인: .+ → [+−][XYZ] · \d+:\d\d$/.test(t)) && lines.hidden,
+      '🪄: while it looks, a line says which unit of the round it is at, which way, and the time; hidden after', JSON.stringify(lines));
+    const auto1 = await ev(() => window.__sv.explode.state(window.__sv.active).steps.map((s) => ({ name: s.name, parts: s.parts.map((p) => p.name).sort().join(), dir: s.dir, dist: s.dist, start: s.start })));
+    check(auto1.length === 2 && auto1[0].parts === 'lid,pin' && auto1[1].parts === 'block' && auto1.every((s) => s.dir.join() === '0,0,1' && s.dist > 0) && auto1.every((s, i) => s.start === i),
+      '🪄: the lid (with the pin: the same way at the same time, one step) before the block, everything up, the plate stays', JSON.stringify(auto1));
+    await settled();
+    check(await ev(() => /ok/.test(document.getElementById('exCheck').className)), '🪄: its plan has no collision');
+    await ev(() => window.__sv.undo());
+    check(await ev(() => { const s = window.__sv.explode.state(window.__sv.active).steps; return s.length === 1 && s[0].dist === 5; }), '🪄: undo brings the plan before back');
+    // MCP: only returned; another base
+    const a2 = await cmd('explode_auto', { apply: false, base_parts: [ids.block] });
+    check(a2.applied === false && a2.steps.length === a2.steps_found && await ev(() => window.__sv.explode.state(window.__sv.active).steps.length === 1)
+      && a2.base.names === 'block' && a2.order.some((o) => o.name === 'base' && o.axis && o.axis !== '+z') && a2.order.some((o) => o.part_ids.includes(ids.lid) && o.axis === '+z'),
+    'auto_explode_plan: apply false only returns it; with the block fixed the plate slides out from under it, the lid goes up', JSON.stringify(a2.order));
+    const a3 = await cmd('explode_auto', {});
+    check(a3.applied && a3.check && a3.check.ok === true && a3.plan.steps.length === 2 && a3.stuck.length === 0, 'auto_explode_plan: made the plan, checked: ok', JSON.stringify({ check: a3.check, n: a3.plan && a3.plan.steps.length }));
+    check((await cmd('explode_auto', { unit: 'all' })).error && (await cmd('explode_auto', { duration_s: 0 })).error, 'auto_explode_plan: a wrong unit or duration is refused');
+    // the model changing while it is searched: stopped, nothing changes
+    const autoRace = await ev(async (id) => {
+      const sv = window.__sv, t = sv.active, before = sv.explode.state(t).steps.length;
+      const p = sv.explode.auto(t, {});
+      sv.setVisible(t, [t.parts.find((q) => q.id === id)], false);
+      const r = await p;
+      sv.setVisible(t, [t.parts.find((q) => q.id === id)], true);
+      return { r, same: sv.explode.state(t).steps.length === before };
+    }, ids.pin);
+    check(autoRace.r === null && autoRace.same, '🪄: the model changing meanwhile stops it, the plan stays', JSON.stringify(autoRace));
+
+    // ---- 🪄 and a video never run at once
+    const both = await ev(async () => {
+      const sv = window.__sv, t = sv.active, out = {};
+      const p = sv.explode.auto(t, {});
+      try { sv.video.end(sv.video.begin(t)); out.videoDuringAuto = 'started'; } catch (e) { out.videoDuringAuto = e.message; }
+      await p;
+      const job = sv.video.begin(t);
+      try { await sv.explode.auto(t, {}); out.autoDuringVideo = 'ran'; } catch (e) { out.autoDuringVideo = e.message; } finally { sv.video.end(job); }
+      return out;
+    });
+    check(/자동 분해/.test(both.videoDuringAuto) && /영상/.test(both.autoDuringVideo), 'a video cannot start while the order is searched, nor the search while a video is made', JSON.stringify(both));
+
+    // ---- a sub-assembly bolted through the base (its nut under it), below a node that only wraps it: taken apart
+    await ev(() => {
+      const sv = window.__sv;
+      const box = (x0, y0, z0, x1, y1, z1) => {
+        const P = [], N = [], I = [];
+        const faces = [
+          [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], [1, 0, 0]], [[x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [-1, 0, 0]],
+          [[x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [0, 1, 0]], [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0, -1, 0]],
+          [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1]], [[x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0], [0, 0, -1]]];
+        faces.forEach((f, k) => { for (let i = 0; i < 4; i++) { P.push(...f[i]); N.push(...f[4]); } I.push(k * 4, k * 4 + 1, k * 4 + 2, k * 4, k * 4 + 2, k * 4 + 3); });
+        return { P, N, I };
+      };
+      const mesh = (name, boxes) => {
+        const P = [], N = [], I = [], ff = [], fl = [];
+        for (const b of boxes) { const o = P.length / 3, t = I.length / 3; P.push(...b.P); N.push(...b.N); I.push(...b.I.map((i) => i + o)); for (let k = 0; k < 6; k++) { ff.push(t + k * 2); fl.push(t + k * 2 + 1); } }
+        return { name, color: [0.7, 0.7, 0.7], position: new Float32Array(P), normal: new Float32Array(N), index: new Uint32Array(I), colors: null,
+          edges: new Float32Array(0), faceFirst: new Int32Array(ff), faceLast: new Int32Array(fl) };
+      };
+      const ring = (r, R, z0, z1) => [box(-R, -R, z0, R, -r, z1), box(-R, r, z0, R, R, z1), box(-R, -r, z0, -r, r, z1), box(r, -r, z0, R, r, z1)];
+      sv.loadResult('wrapdemo', {
+        tree: { name: 'wrapdemo', meshes: [], children: [{ name: 'plate', meshes: [0], children: [] },
+          { name: 'wrapper', meshes: [], children: [{ name: 'asm', meshes: [], children: [{ name: 'bolt', meshes: [1], children: [] }, { name: 'nut', meshes: [2], children: [] }] }] }] },
+        meshes: [mesh('plate', [...ring(3, 20, 0, 4)]), mesh('bolt', [box(-2, -2, -6, 2, 2, 4), box(-5, -5, 4, 5, 5, 6)]), mesh('nut', ring(2, 5, -4, 0))] });
+    });
+    const wd = await cmd('explode_auto', {});
+    const wo = wd.order ? wd.order.map((o) => `${o.name}:${o.axis}`) : [];
+    check(wd.stuck && wd.stuck.length === 0 && wo.length === 2 && wo.some((x) => /^nut:/.test(x) && !/\+z/.test(x)) && wo.some((x) => x === 'bolt:+z') && wd.check && wd.check.ok,
+      'auto: a bolted sub-assembly under a wrapping node is taken apart (nut off, bolt up)', JSON.stringify({ wo, stuck: wd.stuck, check: wd.check }));
+    await ev(() => window.__sv.runCommand('tab', { tab: 'wrapdemo', action: 'close' }));
+
+    // ---- the plan keeps the distances as checked: A goes 15.2 out of a tunnel past a sleeve, B then up a shaft just
+    // beyond it (rounded up to 16, A would be in B's way)
+    await ev(() => {
+      const sv = window.__sv;
+      const cuboid = (x, y, z, w, h, d) => {
+        const [x0, y0, z0, x1, y1, z1] = [x, y, z, x + w, y + h, z + d], P = [], N = [], I = [];
+        const faces = [
+          [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], [1, 0, 0]], [[x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [-1, 0, 0]],
+          [[x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [0, 1, 0]], [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0, -1, 0]],
+          [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1]], [[x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0], [0, 0, -1]]];
+        faces.forEach((f, k) => { for (let i = 0; i < 4; i++) { P.push(...f[i]); N.push(...f[4]); } I.push(k * 4, k * 4 + 1, k * 4 + 2, k * 4, k * 4 + 2, k * 4 + 3); });
+        return { P, N, I };
+      };
+      const mesh = (name, boxes) => {
+        const P = [], N = [], I = [], ff = [], fl = [];
+        for (const b of boxes) { const o = P.length / 3, t = I.length / 3; P.push(...b.P); N.push(...b.N); I.push(...b.I.map((i) => i + o)); for (let k = 0; k < 6; k++) { ff.push(t + k * 2); fl.push(t + k * 2 + 1); } }
+        return { name, color: [0.7, 0.7, 0.7], position: new Float32Array(P), normal: new Float32Array(N), index: new Uint32Array(I), colors: null,
+          edges: new Float32Array(0), faceFirst: new Int32Array(ff), faceLast: new Int32Array(fl) };
+      };
+      const meshes = [mesh('A', [cuboid(0, 0, 0, 1, 1, 1)]), mesh('B', [cuboid(16.6, 0, -20, 1, 1, 1)]),
+        mesh('tunnel', [cuboid(-2, -1, -1, 4, 3, 1), cuboid(-2, -1, 1, 4, 3, 1), cuboid(-2, -1, 0, 4, 1, 1), cuboid(-2, 1, 0, 4, 1, 1), cuboid(-2, 0, 0, 1, 1, 1)]),
+        mesh('sleeve', [cuboid(8, -1, -1, 2.2, 1, 3), cuboid(8, 1, -1, 2.2, 1, 3), cuboid(8, 0, -1, 2.2, 1, 1), cuboid(8, 0, 1, 2.2, 1, 1)]),
+        mesh('shaft', [cuboid(15.6, -1, -21, 1, 3, 16), cuboid(17.6, -1, -21, 1, 3, 16), cuboid(16.6, -1, -21, 1, 1, 16), cuboid(16.6, 1, -21, 1, 1, 16), cuboid(16.6, 0, -21, 1, 1, 1)])];
+      sv.loadResult('rounding', { tree: { name: 'rounding', meshes: [], children: meshes.map((m, i) => ({ name: m.name, meshes: [i], children: [] })) }, meshes });
+    });
+    const rid = await ev(() => Object.fromEntries(window.__sv.active.parts.map((p) => [p.name, p.id])));
+    const rr = await cmd('explode_auto', { unit: 'part', margin_mm: 5, parts: [rid.A, rid.B], base_parts: [rid.tunnel, rid.sleeve, rid.shaft] });
+    check(rr.applied && rr.order && rr.order.map((o) => `${o.name}:${o.axis}`).join() === 'A:+x,B:+z' && rr.check && rr.check.ok,
+      'auto: the plan keeps the distances it checked (no rounding that puts a unit in the way of a later one)', JSON.stringify({ order: rr.order, check: rr.check }));
+    // cancelled at once (a short search that never paused): nothing is applied
+    const planBefore = await ev(() => JSON.stringify(window.__sv.explode.state(window.__sv.active).steps.map((s) => s.dist)));
+    const cancelled = await ev(async () => {
+      const run = { cancelled: false, onCancel: [] };
+      const p = window.__sv.runCommand('explode_auto', { unit: 'part', margin_mm: 9 }, run);
+      run.cancelled = true;
+      for (const f of run.onCancel) f();
+      return p.then(() => 'applied', (e) => e.message);
+    });
+    const planAfter = await ev(() => JSON.stringify(window.__sv.explode.state(window.__sv.active).steps.map((s) => s.dist)));
+    check(/취소/.test(cancelled) && planBefore === planAfter, 'auto_explode_plan cancelled at once: the plan stays', JSON.stringify({ cancelled, planBefore, planAfter }));
+    await ev(() => window.__sv.runCommand('tab', { tab: 'rounding', action: 'close' }));
+
     await ev(() => window.__sv.runCommand('tab', { tab: 'rig', action: 'close' }));
     await wait(200);
     check(!errors.length, 'no console errors', errors.join(' | '));
