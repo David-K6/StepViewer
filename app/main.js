@@ -3158,13 +3158,15 @@ function pickPlaneFromHit(tab, hit) {
 }
 
 // ---------------------------------------------------------------- selection / tree
-function selectParts(list, additive = false) {
+/** list becomes the selection, or (additive) is added to it: one part already selected is taken out again (Ctrl+click)
+ *  unless keep (a Ctrl+Shift range of one) */
+function selectParts(list, additive = false, keep = false) {
   const tab = active;
   if (!tab) return;
   const changed = new Set(tab.selection);
   if (!additive) tab.selection.clear();
   for (const p of list) {
-    if (additive && tab.selection.has(p) && list.length === 1) tab.selection.delete(p);
+    if (additive && !keep && tab.selection.has(p) && list.length === 1) tab.selection.delete(p);
     else tab.selection.add(p);
   }
   for (const p of tab.selection) changed.add(p);
@@ -3302,7 +3304,7 @@ function renderTree() {
     }
     frag.appendChild(row);
     rowByNode.set(n, row);
-    if (hasKids && tab.expanded.has(n.id)) for (const c of n.children) addRow(c, depth + 1, false);
+    if (hasKids && tab.expanded.has(n.id)) { row.dataset.open = '1'; for (const c of n.children) addRow(c, depth + 1, false); }
   };
   if (filter) {
     let count = 0;
@@ -3327,6 +3329,13 @@ function updateTreeStates() {
   }
 }
 
+/** a part clicked in the view: selected (add: Ctrl, toggled), shown in the tree, and where a Shift+click range in the
+ *  tree starts */
+function pickPart(tab, part, add = false) {
+  selectParts([part], add);
+  revealPart(tab, part);
+  if (part.node) tab.treeAnchor = part.node;
+}
 function revealPart(tab, part) {
   let n = part.node && part.node.parent;
   let changed = false;
@@ -3362,8 +3371,27 @@ $('tree').addEventListener('click', (e) => {
     setVisible(tab, n.partList, !anyVis);
     return;
   }
-  selectParts(n.partList, e.ctrlKey || e.metaKey);
+  const add = e.ctrlKey || e.metaKey;
+  if (e.shiftKey) { // Shift: the rows from the last one clicked to this one (Ctrl+Shift: added to what is selected)
+    const range = treeRange(tab, tab.treeAnchor, n);
+    if (range) { selectParts(range, add, true); return; }
+  }
+  tab.treeAnchor = n;
+  selectParts(n.partList, add);
 });
+/** the parts of the tree rows from a to b as shown (either way round), or null when a is not shown. A row whose
+ *  children are shown below it brings only what of it is in the range (its rows), unless it is a or b itself. */
+function treeRange(tab, a, b) {
+  const rows = [...rowByNode.keys()], i = rows.indexOf(a), j = rows.indexOf(b);
+  if (i < 0 || j < 0) return null;
+  const out = new Set();
+  for (let k = Math.min(i, j); k <= Math.max(i, j); k++) {
+    const n = rows[k];
+    if (n !== a && n !== b && rowByNode.get(n).dataset.open) continue;
+    for (const p of n.partList) out.add(p);
+  }
+  return [...out];
+}
 $('tree').addEventListener('dblclick', (e) => {
   const row = e.target.closest('.tnode');
   if (!row || !active || e.target.classList.contains('eye') || e.target.classList.contains('tw')) return;
@@ -3638,7 +3666,7 @@ function onRightClick(e) {
   if (!tab || tab.loading) return;
   if (tab.pending) { cancelPending(); return; } // right click also aborts an unfinished measurement
   const hit = pick(e);
-  if (hit && !tab.selection.has(hit.part)) { selectParts([hit.part]); revealPart(tab, hit.part); }
+  if (hit && !tab.selection.has(hit.part)) pickPart(tab, hit.part);
   else if (hit && !hit.cap && mode === 'select' && !exploded(tab) && !actionFace(tab)) {
     const f = brepFaceOf(hit.part, hit.tri);
     if (f >= 0) clickEntity(tab, { kind: 'face', part: hit.part, f, point: hit.point.clone(), viewNormal: hit.normal.clone(), key: `${hit.part.id}:f:${f}` });
@@ -3656,7 +3684,7 @@ function onClick(e) {
       const ent = entityFromHit(tab, hit, e);
       if (ent) { clickEntity(tab, ent); setEntityHover(tab, null); return; }
     }
-    if (hit) { selectParts([hit.part], e.ctrlKey || e.metaKey); revealPart(tab, hit.part); }
+    if (hit) pickPart(tab, hit.part, e.ctrlKey || e.metaKey);
     else if (!e.ctrlKey) selectParts([]);
     return;
   }
@@ -4486,7 +4514,7 @@ function endBodyDrag(e, cancelled = false) {
   clearTimeout(d.lp);
   if (d.raf) { cancelAnimationFrame(d.raf); d.raf = 0; }
   if (d.started) { stepBodyDrag(d); endGesture(); }
-  else if (!cancelled && active === d.tab) { selectParts([d.part], d.add); revealPart(d.tab, d.part); } // a click
+  else if (!cancelled && active === d.tab) pickPart(d.tab, d.part, d.add); // a click
   dragPtr = null;
   syncPlaceUI();
   return true;

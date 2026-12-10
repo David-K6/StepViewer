@@ -87,6 +87,52 @@ const throws = (f) => { try { f(); return false; } catch { return true; } };
     await frame();
     const snap0 = await ev(() => window.__sv.active.parts.map((p) => Array.from(p.mesh.geometry.getAttribute('position').array).join(',')));
 
+    // ---- the model tree: Shift+click selects the rows between the last one clicked and this one
+    {
+      const row = (name, k = 0) => page.evaluateHandle((n, i) => [...document.querySelectorAll('#tree .tnode')].filter((r) => r.querySelector('.tname').textContent === n)[i], name, k);
+      const click = async (name, k = 0, mods = [], sel = '.tname') => {
+        for (const m of mods) await page.keyboard.down(m);
+        await (await row(name, k)).asElement().$(sel).then((e) => e.click());
+        for (const m of mods.reverse()) await page.keyboard.up(m);
+      };
+      const selNames = () => ev(() => { const t = window.__sv.active; return t.parts.filter((p) => t.selection.has(p)).map((p) => p.name).join(); });
+      await ev(() => window.__sv.selectParts([]));
+      await click('base');
+      await click('cap', 0, ['Shift']);
+      check(await selNames() === 'base,chip,chip,led,cap' && await ev(() => window.getSelection().toString() === ''),
+        'tree: Shift+click selects every row from the last one clicked (a closed assembly row brings all its parts), without selecting text', await selNames());
+      await click('board', 0, [], '.tw'); // open it
+      await click('base');
+      await click('chip', 0, ['Shift']);
+      check(await selNames() === 'base,chip', 'tree: an open assembly row inside the range brings only its rows that are in it', await selNames());
+      await click('cap', 0, ['Control']);
+      await click('led', 0, ['Control', 'Shift']);
+      check(await selNames() === 'base,chip,led,cap', 'tree: Ctrl+click adds and moves the start; Ctrl+Shift+click adds the range to the selection', await selNames());
+      await click('led', 0, ['Control', 'Shift']);
+      check(await selNames() === 'base,chip,led,cap', 'tree: Ctrl+Shift+click on a selected row keeps it (a range is never taken out)', await selNames());
+      await click('chip', 1, ['Shift']);
+      check(await selNames() === 'chip,led,cap', 'tree: Shift+click (the start where it was) replaces the selection with the range', await selNames());
+      await ev(() => { const f = document.getElementById('treeFilter'); f.value = 'chip'; f.dispatchEvent(new Event('input')); });
+      await click('chip', 0, ['Shift']); // the start (cap) is not shown: an ordinary click
+      check(await selNames() === 'chip', 'tree: when the last row clicked is not shown (filtered out), Shift+click selects only this row', await selNames());
+      await page.focus('#treeFilter');
+      await click('chip', 1, ['Shift']);
+      check(await selNames() === 'chip,chip', 'tree: a range in the filtered list', await selNames());
+      check(await ev(() => document.activeElement !== document.getElementById('treeFilter')), 'tree: Shift+click takes the focus off the filter (the keys go to the shortcuts again)');
+      await ev(() => { const f = document.getElementById('treeFilter'); f.value = ''; f.dispatchEvent(new Event('input')); window.__sv.selectParts([]); });
+      // a part clicked in the view (in Move mode too: a click that does not drag) is where the range starts
+      await click('base');
+      await ev(() => { window.__sv.setView(window.__sv.active, 'top', false); window.__sv.setMode('move'); window.__sv.selectParts([]); });
+      await frame();
+      const capAt = await ev(() => { const sv = window.__sv, t = sv.active, p = t.parts.find((q) => q.name === 'cap'), r = sv.renderer.domElement.getBoundingClientRect();
+        const v = p.box.getCenter(new sv.THREE.Vector3()).setZ(p.box.max.z).project(t.camera); return [r.left + (v.x + 1) / 2 * r.width, r.top + (1 - v.y) / 2 * r.height]; });
+      await page.mouse.click(capAt[0], capAt[1]);
+      const picked = await selNames();
+      await click('led', 0, ['Shift']);
+      check(picked === 'cap' && await selNames() === 'led,cap', 'tree: a part clicked in the view in Move mode starts the Shift+click range', `${picked} / ${await selNames()}`);
+      await ev(() => { window.__sv.setMode('select'); window.__sv.selectParts([]); window.__sv.setView(window.__sv.active, 'iso', false); });
+    }
+
     // ---- the panel and adding a step from the selection
     await page.keyboard.press('b');
     check(await ev(() => !document.getElementById('explodePanel').classList.contains('hidden')), 'B opens the exploded-view panel');
